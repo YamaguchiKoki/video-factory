@@ -92,6 +92,39 @@ describe("selectTopics", () => {
     expect(rejected.map((t) => t.title)).toEqual(["usd-2"]);
   });
 
+  it("多様性で足りなければ、外した候補から点数順に補う（fx-daily: 3件、同じ subject は2件まで）", () => {
+    const scored = scoreCandidates(
+      [
+        draft({ title: "usd-1", subjects: ["USD"], newsImportance: 0.9 }),
+        draft({ title: "usd-2", subjects: ["USD"], newsImportance: 0.8 }),
+        draft({ title: "usd-3", subjects: ["USD"], newsImportance: 0.7 }),
+        draft({ title: "usd-4", subjects: ["USD"], newsImportance: 0.6 }),
+      ],
+      items,
+      window,
+      scoring,
+    );
+    const { topics, rejected } = selectTopics(scored, 3, 2);
+    expect(topics.map((t) => t.title)).toEqual(["usd-1", "usd-2", "usd-3"]);
+    expect(rejected.map((t) => t.title)).toEqual(["usd-4"]);
+  });
+
+  it("補った候補も点数順に並べる", () => {
+    const scored = scoreCandidates(
+      [
+        draft({ title: "usd-1", subjects: ["USD"], newsImportance: 0.9 }),
+        draft({ title: "usd-2", subjects: ["USD"], newsImportance: 0.8 }),
+        draft({ title: "jpy", subjects: ["JPY"], newsImportance: 0.1 }),
+      ],
+      items,
+      window,
+      scoring,
+    );
+    const { topics, rejected } = selectTopics(scored, 3, 1);
+    expect(topics.map((t) => t.title)).toEqual(["usd-1", "usd-2", "jpy"]);
+    expect(rejected).toEqual([]);
+  });
+
   it("候補が足りなければ選べた分だけ返す", () => {
     const scored = scoreCandidates([draft({})], items, window, scoring);
     expect(selectTopics(scored, 3, 2).topics).toHaveLength(1);

@@ -76,7 +76,8 @@ export const scoreCandidates = (
 
 /**
  * 選定（spec §4.2 の 3）。並び順のまま見て、どの subject もすでに maxPerSubject 件選ばれていなければ選ぶ。
- * count 件に満たなくても選べた分を返す（足りるかは呼び出し側が判断する）。
+ * それで count 件に満たなければ、外した候補から点数順に補う（多様性は好みであって、選べない理由にしない）。
+ * 選んだトピックは点数順に並べる。候補自体が足りなければ選べた分を返す（足りるかは呼び出し側が判断する）。
  */
 export const selectTopics = (
   scored: ReadonlyArray<Topic>,
@@ -84,18 +85,19 @@ export const selectTopics = (
   maxPerSubject: number,
 ): { topics: Array<Topic>; rejected: Array<Topic> } => {
   const used = new Map<string, number>();
-  const topics: Array<Topic> = [];
-  const rejected: Array<Topic> = [];
+  const picked = new Set<Topic>();
   for (const topic of scored) {
-    const fits =
-      topics.length < count &&
-      topic.subjects.every((subject) => (used.get(subject) ?? 0) < maxPerSubject);
-    if (!fits) {
-      rejected.push(topic);
-      continue;
-    }
-    topics.push(topic);
+    if (picked.size >= count) break;
+    if (!topic.subjects.every((subject) => (used.get(subject) ?? 0) < maxPerSubject)) continue;
+    picked.add(topic);
     for (const subject of topic.subjects) used.set(subject, (used.get(subject) ?? 0) + 1);
   }
-  return { topics, rejected };
+  for (const topic of scored) {
+    if (picked.size >= count) break;
+    picked.add(topic);
+  }
+  return {
+    topics: scored.filter((topic) => picked.has(topic)),
+    rejected: scored.filter((topic) => !picked.has(topic)),
+  };
 };
