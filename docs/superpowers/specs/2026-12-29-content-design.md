@@ -83,7 +83,7 @@ Topic      { id, title, subjects: string[], itemIds: string[], timeRange: { from
    news ソースが全部失敗したときだけ `StageFailure { transient: false }` にする（全部 0件でも失敗にする。Select の候補が無いため）。
 5. 成果物: `collect.items`（`items` と `statuses`）、`collect.context`。
 
-HTTP の取得には `User-Agent: video-factory/<version> (+<リポジトリの URL>)` を付ける。5xx・タイムアウト・429 はソース内で
+HTTP の取得には `User-Agent: video-factory/<version>` を付ける（個人を特定できる情報は入れない）。5xx・タイムアウト・429 はソース内で
 有限回リトライし、それでも失敗したらそのソースの失敗として記録する。
 
 ### 4.2 Select
