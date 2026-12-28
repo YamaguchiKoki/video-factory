@@ -2848,6 +2848,22 @@ it.effect("EpisodeStatus はレビュー待ちの revision と候補を見せ、
     }),
   ),
 );
+
+it.effect("失敗した Episode を却下すると、EpisodeStatus は失敗のステージを消して却下を見せる", () =>
+  makeStory().story(
+    ...requestEpisode(settings({ gate: false })),
+    Story.call(Newsroom.collect, { runId: RUN }),
+    Story.die(Newsroom.collect, new Error("socket closed")),
+    Story.then(
+      ep,
+      new EpisodeFailed({ attempt: 1, stage: "collect", reason: "defect: socket closed" }),
+    ),
+    Story.saga(ProduceEpisode, key(1), { _tag: "Died" }),
+    Story.when(new RejectEpisode({ runId: RUN, reason: "見送り", by: "op" })),
+    Story.then(ep, new EpisodeRejected({ attempt: 1, reason: "見送り", by: "op" })),
+    Story.view(EpisodeStatus, ep, { status: "rejected", failedStage: null, reason: "見送り" }),
+  ),
+);
 ```
 
 同じファイルの「ステージが defect で落ちたら…」の Story で、`Story.saga(ProduceEpisode, key(1), { _tag: "Died" })` の後に、失敗の表示を確かめる1手を追加:
@@ -2942,6 +2958,7 @@ export class EpisodeStatus extends Domain.View(
         ...v,
         status: "rejected" as const,
         candidate: null,
+        failedStage: null,
         reason: e.reason,
       }),
       EpisodeFailed: (v, e) => ({
@@ -3088,7 +3105,8 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { signJobToken, verifyJobToken, type JobClaims } from "../src/JobToken.ts";
 
-const SECRET = "test-secret-0123456789";
+const SECRET = "test-secret-0123456789abcdefghijklmnop";
+const OTHER_SECRET = "other-secret-0123456789abcdefghijklmn";
 const NOW = 1_900_000_000;
 const claims: JobClaims = {
   runId: "fx-daily:2026-12-24",
@@ -3098,13 +3116,15 @@ const claims: JobClaims = {
   exp: 2_000_000_000,
 };
 
+const BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
 /** 検証が InvalidJobToken で失敗し、その理由を返す（defect なら失敗する）。 */
 const rejectionOf = (secret: string, token: string, now = NOW) =>
   verifyJobToken(secret, token, now).pipe(
     Effect.flip,
     Effect.map((error) => {
       expect(error._tag).toBe("InvalidJobToken");
-      return error.reason;
+      return error._tag === "InvalidJobToken" ? error.reason : null;
     }),
   );
 
@@ -3119,7 +3139,7 @@ describe("JobToken", () => {
   it.effect("別の秘密鍵では検証に失敗する", () =>
     Effect.gen(function* () {
       const token = yield* signJobToken(SECRET, claims);
-      expect(yield* rejectionOf("other-secret", token)).toBe("bad signature");
+      expect(yield* rejectionOf(OTHER_SECRET, token)).toBe("bad signature");
     }),
   );
 
@@ -3132,10 +3152,12 @@ describe("JobToken", () => {
     }),
   );
 
-  it.effect("期限切れは検証に失敗する", () =>
+  it.effect("期限の秒ちょうどからは期限切れで、その1秒前までは通る", () =>
     Effect.gen(function* () {
       const token = yield* signJobToken(SECRET, claims);
-      expect(yield* rejectionOf(SECRET, token, 2_000_000_001)).toBe("expired");
+      expect(yield* verifyJobToken(SECRET, token, claims.exp - 1)).toEqual(claims);
+      expect(yield* rejectionOf(SECRET, token, claims.exp)).toBe("expired");
+      expect(yield* rejectionOf(SECRET, token, claims.exp + 1)).toBe("expired");
     }),
   );
 
@@ -3144,6 +3166,33 @@ describe("JobToken", () => {
       expect(yield* rejectionOf(SECRET, "garbage")).toBe("malformed");
       expect(yield* rejectionOf(SECRET, "a.b.c")).toBe("malformed");
       expect(yield* rejectionOf(SECRET, "abc.!!!")).toBe("malformed");
+    }),
+  );
+
+  it.effect("署名の使われないビットだけを変えた別表記は受け付けない", () =>
+    Effect.gen(function* () {
+      const token = yield* signJobToken(SECRET, claims);
+      const [body, signature = ""] = token.split(".");
+      const last = BASE64URL.indexOf(signature.slice(-1));
+      // 32 バイトの署名は 43 文字で、最後の文字の下位2ビットは使われない。
+      const variant = `${signature.slice(0, -1)}${BASE64URL[last ^ 1]}`;
+      // atob は使われないビットを無視するので、復号すると同じバイト列になる。
+      const decode = (text: string) => atob(text.replaceAll("-", "+").replaceAll("_", "/") + "=");
+      expect(decode(variant)).toBe(decode(signature));
+      expect(yield* rejectionOf(SECRET, `${body}.${variant}`)).toBe("malformed");
+      expect(yield* rejectionOf(SECRET, `${body}.${signature}A`)).toBe("malformed");
+    }),
+  );
+
+  it.effect("短すぎる秘密鍵では、署名も検証も defect ではなく InvalidJobSecret で失敗する", () =>
+    Effect.gen(function* () {
+      const token = yield* signJobToken(SECRET, claims);
+      for (const secret of ["", "short-secret"]) {
+        expect((yield* Effect.flip(signJobToken(secret, claims)))._tag).toBe("InvalidJobSecret");
+        expect((yield* Effect.flip(verifyJobToken(secret, token, NOW)))._tag).toBe(
+          "InvalidJobSecret",
+        );
+      }
     }),
   );
 });
@@ -3196,6 +3245,16 @@ export class InvalidJobToken extends Schema.TaggedError<InvalidJobToken>()("Inva
   reason: Schema.Literals(["malformed", "bad signature", "bad claims", "expired"]),
 }) {}
 
+/** 秘密鍵が使えない（短すぎる、または鍵として取り込めない）。設定の誤りなので、トークンの不正とは分ける。 */
+export class InvalidJobSecret extends Schema.TaggedError<InvalidJobSecret>()("InvalidJobSecret", {
+  reason: Schema.String,
+}) {}
+
+/** HMAC-SHA256 の鍵の最小長（バイト）。 */
+export const MIN_SECRET_BYTES = 32;
+/** HMAC-SHA256 の署名（32 バイト）の base64url の長さ。 */
+const SIGNATURE_LENGTH = 43;
+
 const encoder = new TextEncoder();
 
 const toBase64Url = (bytes: Uint8Array): string =>
@@ -3218,17 +3277,27 @@ const fromBase64Url = (text: string) =>
   });
 
 const hmacKey = (secret: string) =>
-  Effect.promise(() =>
-    crypto.subtle.importKey(
-      "raw",
-      encoder.encode(secret),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign", "verify"],
-    ),
-  );
+  Effect.gen(function* () {
+    const bytes = encoder.encode(secret);
+    if (bytes.length < MIN_SECRET_BYTES) {
+      return yield* new InvalidJobSecret({
+        reason: `secret must be at least ${MIN_SECRET_BYTES} bytes`,
+      });
+    }
+    return yield* Effect.tryPromise({
+      try: () =>
+        crypto.subtle.importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, false, [
+          "sign",
+          "verify",
+        ]),
+      catch: (error) => new InvalidJobSecret({ reason: String(error) }),
+    });
+  });
 
-/** `base64url(claims).base64url(HMAC-SHA256)`。コンテナに渡すコールバック用のトークン。 */
+/**
+ * `base64url(claims).base64url(HMAC-SHA256)`。コンテナに渡すコールバック用のトークン。
+ * 秘密鍵は {@link MIN_SECRET_BYTES} バイト以上（足りなければ InvalidJobSecret）。
+ */
 export const signJobToken = (secret: string, claims: JobClaims) =>
   Effect.gen(function* () {
     const body = toBase64Url(encoder.encode(JSON.stringify(claims)));
@@ -3240,7 +3309,8 @@ export const signJobToken = (secret: string, claims: JobClaims) =>
   });
 
 /**
- * 署名と期限を検証して claims を返す。失敗はすべて InvalidJobToken（defect にはしない）。
+ * 署名と期限を検証して claims を返す。トークンの不正は InvalidJobToken、秘密鍵の誤りは
+ * InvalidJobSecret で失敗する（defect にはしない）。`exp` の秒ちょうどから期限切れとする。
  * `nowSeconds` はテストのために引数で受け取る。
  */
 export const verifyJobToken = (secret: string, token: string, nowSeconds: number) =>
@@ -3251,6 +3321,10 @@ export const verifyJobToken = (secret: string, token: string, nowSeconds: number
       return yield* new InvalidJobToken({ reason: "malformed" });
     }
     const signatureBytes = yield* fromBase64Url(signature);
+    // 使われないビットだけが違う別表記を受け付けない（署名の表記を1つに固定する）。
+    if (signature.length !== SIGNATURE_LENGTH || toBase64Url(signatureBytes) !== signature) {
+      return yield* new InvalidJobToken({ reason: "malformed" });
+    }
     const key = yield* hmacKey(secret);
     const valid = yield* Effect.promise(() =>
       crypto.subtle.verify("HMAC", key, signatureBytes, encoder.encode(body)),
@@ -3260,12 +3334,12 @@ export const verifyJobToken = (secret: string, token: string, nowSeconds: number
     const claims = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(JobClaims))(json).pipe(
       Effect.mapError(() => new InvalidJobToken({ reason: "bad claims" })),
     );
-    if (claims.exp < nowSeconds) return yield* new InvalidJobToken({ reason: "expired" });
+    if (claims.exp <= nowSeconds) return yield* new InvalidJobToken({ reason: "expired" });
     return claims;
   });
 ```
 
-注: 改ざんテストでは、本文を `btoa`（URL セーフでない base64）で作るため、署名が一致せず失敗する。effect 4.2 では TaggedError クラスは `Schema.TaggedError`（`Schema.TaggedErrorClass` は無い）。`atob` は不正な文字で例外を投げるので、復号は `Effect.try` で包み、壊れたトークンを defect ではなく `InvalidJobToken`（`malformed`）にする（Task 12 で 500 ではなく 401 を返すため）。テストは `Exit.isFailure` ではなく `Effect.flip` で失敗の理由まで確かめる（defect でも `isFailure` は true になるため）。
+注: 改ざんテストでは、本文を `btoa`（URL セーフでない base64）で作るため、署名が一致せず失敗する。effect 4.2 では TaggedError クラスは `Schema.TaggedError`（`Schema.TaggedErrorClass` は無い）。`atob` は不正な文字で例外を投げるので、復号は `Effect.try` で包み、壊れたトークンを defect ではなく `InvalidJobToken`（`malformed`）にする（Task 12 で 500 ではなく 401 を返すため）。テストは `Exit.isFailure` ではなく `Effect.flip` で失敗の理由まで確かめる（defect でも `isFailure` は true になるため）。署名は 43 文字で、復号したバイト列を符号化し直して同じ文字列になるものだけを受け付ける（最後の文字の使われないビットだけを変えた別表記を弾く）。`exp` の秒ちょうどから期限切れとする。秘密鍵は 32 バイト以上とし、足りない場合や `importKey` が失敗した場合は `InvalidJobSecret` で失敗する（`Effect.tryPromise`）。
 
 `packages/core/adapters/src/ArtifactStore.ts`:
 ```ts
@@ -3321,7 +3395,7 @@ export const LogNotifier = Layer.succeed(Notifier, {
 - [ ] **Step 5: テストが通ることを確認**
 
 Run: `pnpm --filter @vf/adapters test`
-Expected: PASS（JobToken 5件、ArtifactStore 1件）
+Expected: PASS（JobToken 7件、ArtifactStore 1件）
 
 - [ ] **Step 6: コミット**
 
@@ -3943,7 +4017,7 @@ Expected: format・lint・型チェック・全テストが通る。
 
 - [ ] **Step 4: ローカルで起動して確認**
 
-Run: `ACCESS_ISSUER=https://example.cloudflareaccess.com ACCESS_AUD=dev JOB_TOKEN_SECRET=dev-secret pnpm dev`
+Run: `ACCESS_ISSUER=https://example.cloudflareaccess.com ACCESS_AUD=dev JOB_TOKEN_SECRET=dev-secret-0123456789abcdefghijklmn pnpm dev`
 Expected: workerd 上で Worker が起動する。`curl -i http://localhost:<port>/api/openapi.json` が 401 を返す（Access の JWT が無いため）。
 
 - [ ] **Step 5: コミット**
