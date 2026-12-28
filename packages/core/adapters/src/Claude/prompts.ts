@@ -1,0 +1,116 @@
+import type { NewsItem } from "@vf/domain/Content/NewsItem";
+import type { Outline } from "@vf/domain/Content/Script";
+import type { Violation } from "@vf/domain/Content/ScriptLint";
+import type { ScriptBrief } from "@vf/domain/Content/Writer";
+import type { GenrePack } from "@vf/domain/Pack/GenrePack";
+
+/** 記事の一覧。id は LLM が参照に使うので角括弧で示す。 */
+export const listItems = (items: ReadonlyArray<NewsItem>): string =>
+  items
+    .map(
+      (item) => `[${item.id}] (${item.source}, ${item.publishedAt}) ${item.title}\n${item.summary}`,
+    )
+    .join("\n\n");
+
+export const candidateSystem = (pack: GenrePack): string =>
+  [
+    "あなたはニュース番組の編集者です。記事の一覧を読み、同じ出来事についての記事を1つの候補にまとめます。",
+    `対象（subjects）は次のリストからだけ選んでください: ${pack.subjects.join(", ")}`,
+    "対象と関係の薄い記事（市場に影響しない政治・社会・暗号資産だけの話題など）は候補にしません。",
+    "1つの記事は、いちばん関係の深い候補1つにだけ入れます。",
+    "newsImportance は 0〜1 の数値で、対象の相場への影響の大きさを表します（0 はほぼ影響なし、1 は相場を大きく動かす出来事）。",
+    "itemIds には、一覧の角括弧の中の id をそのまま書きます（角括弧は付けない）。",
+  ].join("\n");
+
+export const candidateUser = (pack: GenrePack, items: ReadonlyArray<NewsItem>): string =>
+  [`対象のリスト: ${pack.subjects.join(", ")}`, "", "記事:", listItems(items)].join("\n");
+
+/** 台本の固定の指示。構成と本文で同じものを使い、prompt caching を効かせる。 */
+export const scriptSystem = (pack: GenrePack): string => {
+  const { persona } = pack;
+  const glossary = persona.glossary
+    .map((entry) =>
+      [
+        `- ${entry.term}`,
+        entry.reading ? `（読み: ${entry.reading}）` : "",
+        entry.note ? ` ${entry.note}` : "",
+      ].join(""),
+    )
+    .join("\n");
+  return [
+    `あなたは「${persona.name}」として、1人で視聴者に語りかける動画の台本を日本語で書きます。`,
+    `語り口: ${persona.tone}`,
+    "",
+    "番組の構成は固定です: 挨拶 → トピックの概観 → トピックごとに premise（前提）→ detail（詳細）→ deepDive（深掘り）→ クロージング。",
+    `- premise: ${persona.phasePrompts.premise}`,
+    `- detail: ${persona.phasePrompts.detail}`,
+    `- deepDive: ${persona.phasePrompts.deepDive}`,
+    "ショートは hook（つかみ）→ summary（1トピックの要約）→ cta（本編への誘導）で、60秒以内に収めます。",
+    "",
+    "書き方の決まり:",
+    `- 1つの発話は1文にし、${pack.script.maxUtteranceChars}文字以内にする。`,
+    "- 発話の id は台本全体で一意にする（例: greeting-1、topic-1-premise-2、short-hook-1）。",
+    "- 時刻・数値は記事にあるものだけを使い、推測で作らない。",
+    `- 記事の文をそのまま写さず、自分の言葉で言い換える（${pack.script.minVerbatimChars}文字以上続けて同じにしない）。触れるときは出典（媒体名）を言う。`,
+    "- 投資の助言や売買の推奨はしない。見通しを語るときは、記事や資料が示す見方として伝える。",
+    "- scene はブロック全体の映像、cue は発話の開始時に出す重ね表示。時刻（price-chart の range、event-marker の at）は対象期間内の ISO-8601（UTC、例: 2026-01-02T13:30:00.000Z）で書く。",
+    "- headline-card と event-marker の itemId には、記事の一覧の角括弧の中の id を書く。",
+    "",
+    "用語集（読みがある語を使う発話では、reading に発話全体の読みを書く）:",
+    glossary,
+  ].join("\n");
+};
+
+const briefText = (brief: ScriptBrief): string => {
+  const referenced = new Set(brief.topics.flatMap((topic) => topic.itemIds));
+  const topics = brief.topics
+    .map(
+      (topic) =>
+        `${topic.id}: ${topic.title}（対象: ${topic.subjects.join(", ")}、切り口: ${topic.angle}、` +
+        `時間帯: ${topic.timeRange.from}〜${topic.timeRange.to}、記事: ${topic.itemIds.join(", ")}）`,
+    )
+    .join("\n");
+  return [
+    `対象期間: ${brief.window.from} 〜 ${brief.window.to}`,
+    "",
+    "トピック（この順に書く）:",
+    topics,
+    "",
+    "参照記事:",
+    listItems(brief.items.filter((item) => referenced.has(item.id))),
+    brief.contexts.length > 0
+      ? "\n添付の PDF は背景資料です。必要な箇所だけ参考にしてください。"
+      : "",
+    brief.feedback === null
+      ? ""
+      : `\nレビューの差し戻しコメント（必ず反映する）:\n${brief.feedback}`,
+  ].join("\n");
+};
+
+export const outlineUser = (brief: ScriptBrief): string =>
+  [
+    briefText(brief),
+    "",
+    "まず構成を決めてください。sections の key は greeting、overview、<トピックid>:premise、<トピックid>:detail、" +
+      "<トピックid>:deepDive、closing の順。各セクションで伝える要点（points）と scene を選びます。",
+  ].join("\n");
+
+export const draftUser = (
+  brief: ScriptBrief,
+  outline: Outline,
+  violations: ReadonlyArray<Violation>,
+): string =>
+  [
+    briefText(brief),
+    "",
+    "構成:",
+    JSON.stringify(outline),
+    "",
+    "この構成に沿って、本編（script）とショート（short）の発話と cue を書いてください。",
+    "本編の topics はトピックと同じ順で、各トピックの blocks は premise・detail・deepDive の3つです。",
+    violations.length === 0
+      ? ""
+      : `\n前回の台本は次の検査に違反しました。すべて直してください:\n${violations
+          .map((violation) => `- ${violation.path}: ${violation.message}`)
+          .join("\n")}`,
+  ].join("\n");
