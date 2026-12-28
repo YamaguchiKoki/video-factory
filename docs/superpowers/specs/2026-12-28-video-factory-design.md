@@ -102,6 +102,8 @@ Saga はジョブからの完了 signal を `DurableDeferred` で待つ。20〜4
 | `Notifier` | レビュー待ち・失敗・公開完了の通知 | Discord Webhook（仮定） |
 | `ArtifactStore` | 成果物の保存・取得 | R2 |
 
+**domain から見たポート:** Saga が直接呼ぶのは、ステージ単位の ExternalSystem 3つ（`Newsroom`: collect / select / write、`Studio`: narrate / resolveVisuals / startRender / package、`Channel`: publish）と、Context.Service ポートの `Notifier` だけ。上表の部品ポート（NewsSource、SignalProvider、Writer など）は、これらのアダプタの内側で組み合わせる。`ArtifactStore` もアダプタ側（`core/adapters`）のポートで、domain は R2 キーの対応（ArtifactMap）だけを扱う。失敗は `StageFailure { reason, transient }` で返し、transient ならステップ内でリトライする。
+
 ### 3.4 Cloudflare リソース
 
 | リソース | 用途 |
@@ -123,8 +125,8 @@ Containers の上限（2026-12 時点）: 定義済み最大 `standard-4`（4 vC
 GenrePack {
   id: "fx-daily",
   locale: "ja-JP",
-  schedule: { anchor: "ny-close", startAfter: "30m", sessions: "mon-fri@America/New_York" },
-  window: { anchor: "ny-close", lookback: "24h" },
+  schedule: { timeZone: "America/New_York", time: "17:00", weekdays: [1, 2, 3, 4, 5], startAfterMinutes: 30, maxDelayMinutes: 180 },
+  window: { lookbackHours: 24 },
   topicCount: 3,
   sources: [
     rss({ name: "investingLive", role: "news", urls: ["https://investinglive.com/feed/news/", "https://investinglive.com/feed/centralbank/"] }),
@@ -136,7 +138,11 @@ GenrePack {
   fallbackVisual: "headline-card",
   scoring: { newsWeight, signalWeight, recencyWeight, diversity },
   persona: { name, tone, glossary, phasePrompts: { premise, detail, deepDive } },
-  review: { gate: true, timeout: "2h", onTimeout: "reject", maxRevisions: 3 },
+  settings: {
+    review: { gate: true, timeoutMinutes: 120, onTimeout: "reject", maxRevisions: 3 },
+    publishGate: false,
+    render: { deadlineMinutes: 60, maxAttempts: 2 },
+  },
   publish: { youtube: { channel, privacy, publishAt: "08:30 Asia/Tokyo", lateMargin: "10m" }, thumbnailStyle, descriptionTemplate },
 }
 ```
@@ -144,8 +150,9 @@ GenrePack {
 **スケジュールの解釈**
 
 - NY クローズ（17:00 America/New_York）は UTC で冬 22:00・夏 21:00 と変わるため、固定 UTC の cron は使わない。
-  Cron Trigger は UTC 21:00〜23:00 の間を30分おきに起動し、「直近の NY クローズ + `startAfter` を過ぎていて、
-  その取引日の Episode が未作成」のときだけ `RequestEpisode` を送る。
+  Cron Trigger は30分おきに起動し、「直近のセッション終了から `startAfterMinutes` 以上・`maxDelayMinutes` 以下」
+  のときだけ `RequestEpisode` を送る。作成済みなら `AlreadyRequested` で拒否されるので、重複起動しても1つだけ作られる。
+- 取引所の休場日は考慮しない（平日判定のみ。12/25 や 1/1 も作られる）。休場日カレンダーはサブプロジェクト2（コンテンツ）で扱う。
 - `runId = {packId}:{取引日（NY 時間）}`。同じ取引日の Episode は1つだけ作られる（Cron の重複起動に対して冪等）。
 - 対象は NY の月〜金セッション。JST では火〜土の朝に実行される。
 - 想定タイムライン（冬時間）: 07:30 JST 開始 → Collect〜Script 約10分 → レビュー最大2時間 → Voice〜Render 約45分。
@@ -153,6 +160,7 @@ GenrePack {
 
 - 実行時の引数で `window` を上書きできる（パックの値は既定値）。
 - `review.onTimeout` の既定は `reject`（誤情報の自動公開を防ぐ）。`approve` も設定できる。
+- `settings` は `RequestEpisode` の入力としてそのまま Episode に渡る（domain はパックのレジストリを参照しない）。
 
 ### 4.2 ソースの役割（role）
 
@@ -237,10 +245,10 @@ Cue    = パックで有効なキュー種別の判別共用体
 
 ### 5.4 ReviewGate
 
-- 管理 UI（`apps/pipeline` の Static Assets）でトピック・台本・lint 結果を表示する。
+- 管理 UI（`apps/pipeline` の Static Assets）でトピック・台本・lint 結果を表示する。UI はサブプロジェクト2で作り、サブプロジェクト1では運用 API（HTTP + OpenAPI、Cloudflare Access の背後）だけを提供する。
 - 操作: **承認** / **差し戻し**（コメント付き。同じ Saga 内で Script のみ再実行、Collect・Select の結果は再利用） / **却下**。
-- 差し戻しのループは revision 番号付きで実装する（§6.4）。`review.maxRevisions` を超えた差し戻しは却下扱い。
-- `review.timeout` 経過時は `review.onTimeout` に従う（既定 `reject`）。
+- 差し戻しのループは revision 番号付きで実装する（§6.4）。`review.maxRevisions` を超える差し戻しは `RevisionLimitReached` で拒否され、運用者が承認か却下を選ぶ（自動で却下にはしない）。
+- `review.timeoutMinutes` 経過時は `review.onTimeout` に従う（既定 `reject`）。Policy が `ExpireReview { revision }` を予約し、まだその revision を待っていれば Episode が `onTimeout` に従って決める。
 - ゲート無効時は即時に承認扱いで進む。
 
 ### 5.5 Voice
@@ -285,28 +293,41 @@ Cue    = パックで有効なキュー種別の判別共用体
 ### 6.1 Episode 集約の状態
 
 ```
-Requested → Collecting → Selecting → Scripting → AwaitingReview ─┬→ Voicing → ResolvingVisuals → Rendering
-                                        ▲                         │     → Packaging → AwaitingPublish → Publishing → Published
-                                        └── RevisionRequested ────┘
-終端: Published / Rejected / Failed(stage, reason)   ※ Failed のみ RetryEpisode で再開できる
+New → InProgress{stage} ─→ AwaitingReview{revision, candidate} ─┬→ InProgress{script…package}
+          ▲                         │ RevisionRequested（revision + 1）│     → AwaitingPublish → InProgress{publish} → Published
+          └─────────────────────────┘                               │
+終端: Published / Rejected      Failed{stage, reason} は RetryEpisode（attempt + 1）または RejectEpisode でのみ抜けられる
 ```
+
+進行中の状態（InProgress / AwaitingReview / AwaitingPublish / Failed）は共通して packId、window、settings、attempt、revision、完了済みステージ（stage と成果物）、実行中のジョブを持つ。
 
 ### 6.2 Command / Event / Rejection
 
-| Command | 主な入力 | Event | Rejection |
-|---|---|---|---|
-| `RequestEpisode` | packId、window、trigger（cron / manual） | `EpisodeRequested` | `AlreadyRequested` |
-| `RecordStageCompleted` | stage、成果物キー、警告 | `StageCompleted` | `UnexpectedStage` |
-| `SubmitForReview` | revision、lint 要約 | `ScriptSubmittedForReview` | `UnexpectedStage` |
-| `ApproveScript` | revision、by | `ScriptApproved` | `NotAwaitingReview`、`StaleRevision` |
-| `RequestRevision` | revision、comment、by | `RevisionRequested` | `NotAwaitingReview`、`StaleRevision`、`RevisionLimitReached` |
-| `RejectEpisode` | reason、by（人 / タイムアウト） | `EpisodeRejected` | `AlreadyTerminal` |
-| `ApprovePublish` | by | `PublishApproved` | `NotAwaitingPublish` |
-| `RecordPublished` | videoIds、予約時刻 | `EpisodePublished` | `AlreadyPublished` |
-| `MarkFailed` | stage、reason | `EpisodeFailed` | `AlreadyTerminal` |
-| `RetryEpisode` | fromStage?（省略時は失敗したステージ） | `EpisodeRetried`（attempt + 1） | `NotFailed` |
+システム（Saga・Policy・コールバック）が送るコマンドは拒否しない。状態や attempt / revision が合わなければ何もしない（`[]`）。ステップと Policy は少なくとも1回実行され、再実行されうるため。
 
-### 6.3 不変条件（`Verify.model` で検証）
+| Command | 送り手 | 主な入力 | Event | Rejection |
+|---|---|---|---|---|
+| `RequestEpisode` | cron / 運用者 | runId、packId、window、settings、trigger | `EpisodeRequested` | `AlreadyRequested` |
+| `RecordStageCompleted` | Saga | attempt、stage、成果物 | `StageCompleted` | なし |
+| `SubmitForReview` | Saga | attempt、revision、候補 | `ScriptSubmittedForReview`（timeoutMinutes 付き） | なし |
+| `ApproveScript` | 運用者 | revision、by | `ScriptApproved` | `NotAwaitingReview`、`StaleRevision` |
+| `RequestRevision` | 運用者 | revision、comment、by | `RevisionRequested` | `NotAwaitingReview`、`StaleRevision`、`RevisionLimitReached` |
+| `RejectEpisode` | 運用者 | reason、by | `EpisodeRejected` | `NotRequested`、`AlreadyTerminal` |
+| `ExpireReview` | 予約（ReviewDeadline） | revision | `EpisodeRejected` または `ScriptApproved` | なし |
+| `StartJob` | Saga | attempt、job、jobAttempt | `JobStarted`（deadlineMinutes 付き） | なし |
+| `RecordJobResult` | コールバック | attempt、job、jobAttempt、result | `JobFinished` | なし（古い結果は無視） |
+| `ExpireJob` | 予約（JobDeadline） | attempt、job、jobAttempt | `JobFinished`（一時的失敗） | なし |
+| `SubmitForPublish` | Saga | attempt | `PublishApprovalRequested` | なし |
+| `ApprovePublish` | 運用者 | by | `PublishApproved` | `NotAwaitingPublish` |
+| `RecordPublished` | Saga | attempt、videoIds | `EpisodePublished` | なし（公開済みなら無視） |
+| `MarkFailed` | Saga の finalizer | attempt、stage、reason | `EpisodeFailed` | なし（終端や別の試行なら無視） |
+| `RetryEpisode` | 運用者 | fromStage?（省略時は失敗したステージ） | `EpisodeRetried`（attempt + 1、再利用するステージ付き） | `NotFailed` |
+
+Policy は集約の状態を読めないため、イベントに必要な値（attempt、revision、settings 由来のタイムアウト）を載せる。Policy は次の4つ: `EpisodeOrchestration`（Saga の起動・signal・却下時の interrupt）、`ReviewDeadline`、`JobDeadline`、`Notifications`。
+
+運用 API の操作者（`by`）は、当面クライアントが送る値を使う（Access の JWT のメールアドレスで上書きするのはサブプロジェクト2）。
+
+### 6.3 不変条件（`Verify.aggregate` で検証）
 
 - 公開は1 Episode につき最大1回（`EpisodePublished` は高々1件）。
 - 承認・差し戻しは現在の revision に対してのみ有効。
@@ -387,7 +408,7 @@ alchemy.run.ts                スタック定義（stage: dev / prod）
 1. **Containers 上の Remotion レンダリング**: 15分・1080p の所要時間と安定性。1ジョブの最大実行時間はドキュメントに記載がないため実測する。不可なら Renderer を Cloudflare 外の実装に差し替える。
 2. **`dukascopy-node` の workerd 動作**: 動作すれば `/resolve` を `apps/pipeline` に移す。
 3. **investingLive RSS の取得条件**: ルートの `/feed` は 403。カテゴリ別フィード（`/feed/news/` 等）と UA の条件を確認する。
-4. **alchemy v2 beta の組み合わせ**: Domain（集約 + Saga + DurableDeferred）、Containers、R2、Cron を1スタックで動かせること。
+4. **alchemy v2 beta の組み合わせ**: Domain（集約 + Saga + DurableDeferred）、R2、Cron、Access を1スタックで動かせること（サブプロジェクト1で実施。ジョブのコールバックは手動で送って確かめる）。Containers の起動とコールバックはサブプロジェクト4で確かめる。
 5. **YouTube Data API の制約**: 未監査プロジェクトからのアップロードの公開範囲制限と監査手続き、API でのコメント固定の可否、カスタムサムネイルの要件（チャンネルの確認状態）を公式ドキュメントで確認する。
 
 ### 11.1 未決事項（ユーザー確認）
@@ -400,7 +421,7 @@ alchemy.run.ts                スタック定義（stage: dev / prod）
 サブプロジェクト1は本 spec から直接実装計画を作る。2以降は、それぞれ spec → 計画 → 実装を回す。
 
 1. **コア骨格**（本 spec §6）: monorepo、`core/domain`（Episode、Saga、ポート、スキーマ）、成果物ストア、レビューゲート、ジャンルパック読み込み、spike 4
-2. **コンテンツ**: Collect → Select → Script（`source-*`、`signal-fx-price-move`、ScriptLint、Writer アダプタ）、spike 3
+2. **コンテンツ**: Collect → Select → Script（`source-*`、`signal-fx-price-move`、ScriptLint、Writer アダプタ）、レビュー UI、spike 3
 3. **音声**: Narrator アダプタ、キャッシュ、タイミング確定
-4. **映像**: ResolveVisuals、`visual-*`、タイムライン構築、`apps/renderer`、ショート、spike 1・2
-5. **配信**: Package（メタデータ、サムネイル）、Publisher、PublishGate、Notifier、spike 5
+4. **映像**: ResolveVisuals、`visual-*`、タイムライン構築、`apps/renderer`、ショート、spike 1・2、spike 4 の Containers 部分
+5. **配信**: Package（メタデータ、サムネイル）、Publisher、Notifier（Discord）、spike 5。PublishGate の仕組み自体はサブプロジェクト1で作る

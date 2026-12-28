@@ -26,7 +26,7 @@
 - **Notifier と ArtifactStore は ExternalSystem ではなく Context.Service ポートにする。** ExternalSystem にすると、Story が全呼び出しへの応答を要求するため。
 - **Verify には時間制限を設ける。** §6.3 の規則を invariants / transitions として書き、`Verify.aggregate` が通ることだけを完了条件にする。全規則の `proved` は追わない。
 
-## spec からの変更（Task 18 で spec に反映する）
+## spec からの変更（この計画と同じコミットで spec に反映済み）
 
 - §3.3 のポートは、domain から見るとステージ単位の ExternalSystem（Newsroom / Studio / Channel）になる。NewsSource / SignalProvider / VisualResolver などの部品インターフェースは、これらのアダプタの内側（サブプロジェクト2・4）で扱う。
 - §6.2 で、システムが送るコマンド（RecordStageCompleted / MarkFailed / RecordPublished / SubmitForReview / StartJob / RecordJobResult / SubmitForPublish）は reject しない。状態が合わないときは `[]` を返す（何もしない）。ステップと Policy は少なくとも1回は実行され、再実行されうるため。
@@ -36,7 +36,13 @@
 - 差し戻しの上限を超えた場合は、`RequestRevision` が `RevisionLimitReached` で拒否される。そのうえで運用者が却下する（自動で却下扱いにはしない）。
 - 運用 API は Cloudflare Access の背後に置き、Worker 側でも Access の JWT を検証する。
 - レビュー UI（画面）はサブプロジェクト2で作る。このサブプロジェクトでは運用 API（HTTP + OpenAPI）だけを提供する。
-- 取引所の休場日は考慮しない（平日判定のみ）。
+- 取引所の休場日は考慮しない（平日判定のみ）。12/25 や 1/1 も Episode が作られる。休場日カレンダーはサブプロジェクト2（コンテンツ）で扱う。
+- 運用 API の操作者（`by`）はクライアントが送る値をそのまま使う。Worker は Access の JWT を検証するが、メールアドレスを `by` に上書きしない。これは既知の課題で、レビュー UI（サブプロジェクト2）で対応する。
+- コンテナの起動とコールバックの実地確認（spike 4 の一部）は、サブプロジェクト4（レンダラ）に移す。このサブプロジェクトでは、コールバックの経路を手動で確かめる。
+
+## タスクの順序
+
+1〜7 で domain の核（walking skeleton まで）を作り、8〜13 で View・アダプタ・Worker を作って dev に配備する（spike 4）。ベータ版の統合の問題を早く見つけるため、Story の網羅（14〜17）と Verify（18）は配備のあとに回す。
 
 ## ファイル構成
 
@@ -44,8 +50,7 @@
 package.json                         ルート：スクリプト、devDependencies
 pnpm-workspace.yaml                  globs と catalog（バージョン固定）
 tsconfig.base.json                   共通コンパイラ設定
-tsconfig.json                        solution（全パッケージを参照）
-tsconfig.stack.json                  alchemy.run.ts 用
+tsconfig.stack.json                  alchemy.run.ts 用（Worker のタスクで作る）
 .oxlintrc.json / .oxfmtrc.json       lint / format 設定（domain の import 制限を含む）
 .gitignore / .node-version
 alchemy.run.ts                       スタック定義
@@ -135,7 +140,7 @@ apps/pipeline/                       @vf/pipeline
 ### Task 1: リポジトリ基盤
 
 **Files:**
-- Create: `package.json`, `pnpm-workspace.yaml`, `tsconfig.base.json`, `tsconfig.json`, `tsconfig.stack.json`, `.oxlintrc.json`, `.oxfmtrc.json`, `.gitignore`, `.node-version`
+- Create: `package.json`, `pnpm-workspace.yaml`, `tsconfig.base.json`, `.oxlintrc.json`, `.oxfmtrc.json`, `.gitignore`, `.node-version`
 
 - [ ] **Step 1: ルートの設定ファイルを作成**
 
@@ -147,7 +152,7 @@ apps/pipeline/                       @vf/pipeline
   "type": "module",
   "scripts": {
     "test": "pnpm -r test",
-    "typecheck": "tsc -b",
+    "typecheck": "pnpm -r --if-present typecheck",
     "lint": "oxlint",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
@@ -159,7 +164,6 @@ apps/pipeline/                       @vf/pipeline
   "dependencies": {
     "@alchemy.run/cloudflare": "catalog:",
     "@alchemy.run/domain": "catalog:",
-    "@vf/pipeline": "workspace:*",
     "alchemy": "catalog:",
     "effect": "catalog:"
   },
@@ -215,28 +219,7 @@ catalog:
 }
 ```
 
-`tsconfig.json`:
-```json
-{
-  "files": [],
-  "references": [
-    { "path": "./packages/core/domain" },
-    { "path": "./packages/core/adapters" },
-    { "path": "./packages/genres/fx-daily" },
-    { "path": "./apps/pipeline" },
-    { "path": "./tsconfig.stack.json" }
-  ]
-}
-```
-
-`tsconfig.stack.json`:
-```json
-{
-  "extends": "./tsconfig.base.json",
-  "include": ["alchemy.run.ts"],
-  "compilerOptions": { "types": ["@cloudflare/workers-types"] }
-}
-```
+型チェックはパッケージごとに `tsc -p .` で行う（project references と `tsc -b` は使わない。`composite` と `noEmit` の組み合わせを避けるため）。パッケージ間の型は、pnpm のワークスペースリンクと各パッケージの `exports`（`./src/*.ts`）で解決される。
 
 `.oxlintrc.json`（domain から基盤・アプリ側への import を禁止し、依存の向きを強制する）:
 ```json
@@ -298,7 +281,7 @@ Expected: エラーなく完了する（ワークスペース配下にパッケ�
 - [ ] **Step 3: コミット**
 
 ```bash
-git add package.json pnpm-workspace.yaml tsconfig.base.json tsconfig.json tsconfig.stack.json .oxlintrc.json .oxfmtrc.json .gitignore .node-version pnpm-lock.yaml
+git add package.json pnpm-workspace.yaml tsconfig.base.json .oxlintrc.json .oxfmtrc.json .gitignore .node-version pnpm-lock.yaml
 git commit -m "chore: pnpm workspace と lint/format/tsconfig の基盤を追加"
 ```
 
@@ -321,7 +304,7 @@ git commit -m "chore: pnpm workspace と lint/format/tsconfig の基盤を追加
   "type": "module",
   "sideEffects": false,
   "exports": { "./*": "./src/*.ts" },
-  "scripts": { "test": "vitest run" },
+  "scripts": { "test": "vitest run", "typecheck": "tsc -p ." },
   "dependencies": {
     "@alchemy.run/domain": "catalog:",
     "alchemy": "catalog:",
@@ -491,19 +474,24 @@ import * as Schema from "effect/Schema";
  * パックから導いた、1本の Episode の進め方。RequestEpisode で受け取り、
  * 以後のイベントにも必要な値を載せる（Policy は集約の状態を読めないため）。
  */
+const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
+
 export const EpisodeSettings = Schema.Struct({
   review: Schema.Struct({
     gate: Schema.Boolean,
-    timeoutMinutes: Schema.Int,
+    timeoutMinutes: PositiveInt,
     onTimeout: Schema.Literals(["reject", "approve"]),
     /** 差し戻しの最大回数。revision は 1 から始まり、最大で maxRevisions + 1 まで進む。 */
-    maxRevisions: Schema.Int,
+    maxRevisions: NonNegativeInt,
   }),
   publishGate: Schema.Boolean,
-  render: Schema.Struct({ deadlineMinutes: Schema.Int, maxAttempts: Schema.Int }),
+  render: Schema.Struct({ deadlineMinutes: PositiveInt, maxAttempts: PositiveInt }),
 });
 export type EpisodeSettings = typeof EpisodeSettings.Type;
 ```
+
+注: `Schema.check` / `Schema.isGreaterThanOrEqualTo` / `Schema.isGreaterThan` の名前が effect 4.2 で違う場合は、`node_modules/effect/dist/Schema.d.ts` で同じ意味のフィルタを探して置き換える。これらの制約は、Verify が負の `maxRevisions` などの不正な設定で規則を破らないために必要。
 
 - [ ] **Step 5: テストが通ることを確認**
 
@@ -576,7 +564,7 @@ import { PackId } from "../src/Episode/Episode.id.ts";
 import { planEpisodeStart, type StartRule } from "../src/Schedule/planEpisodeStart.ts";
 
 const rule: StartRule = {
-  packId: PackId.make("fx-daily"),
+  id: PackId.make("fx-daily"),
   schedule: {
     timeZone: "America/New_York",
     time: "17:00",
@@ -731,8 +719,9 @@ export interface SessionSchedule {
   readonly maxDelayMinutes: number;
 }
 
+/** GenrePack はこの形を満たすので、そのまま渡せる。 */
 export interface StartRule {
-  readonly packId: PackId;
+  readonly id: PackId;
   readonly schedule: SessionSchedule;
   readonly window: { readonly lookbackHours: number };
 }
@@ -771,7 +760,7 @@ export const planEpisodeStart = (now: Date, rule: StartRule): PlannedStart | nul
   if (elapsed > rule.schedule.maxDelayMinutes * MINUTE) return null;
   const from = new Date(close.closeAt.getTime() - rule.window.lookbackHours * 60 * MINUTE);
   return {
-    runId: runIdOf(rule.packId, close.tradingDate),
+    runId: runIdOf(rule.id, close.tradingDate),
     tradingDate: close.tradingDate,
     window: { from: from.toISOString(), to: close.closeAt.toISOString() },
   };
@@ -2534,6 +2523,7 @@ Run: `pnpm --filter @vf/domain test`
 Expected: PASS（Pipeline 2件と Model 1件を含む）
 
 **ここで失敗した場合の判断:**
+- 通知の配列だけが期待と食い違う場合は、Story が並行処理の順序を変えて複数回再生した結果、`notifier.sent` に溜まっている可能性がある。これは Saga のキーの前提とは無関係なので、配列の検証を `toContain` に緩めるか、検証を外して進める。
 - 型エラーや Story の手順の過不足が原因なら、エラーメッセージに従って修正する。Story は不足している `then` / `call` を名指しで報告する。
 - `reviewDeferred(2)` で signal しても Saga が再開しない、または `sagaKeyOf` 形式のキーで `runs.get` が run を見つけない場合は、設計の前提が崩れている。**Task 8 以降に進まず**、ユーザーに報告して、フォールバック設計（1エピソード1 run、`retry#{n}` の Deferred で待つ）に切り替えるか判断を仰ぐ。
 
@@ -2546,615 +2536,7 @@ git commit -m "feat(domain): ProduceEpisode Saga と Policy を追加し、walki
 
 ---
 
-### Task 8: レビューの Story（却下・タイムアウト・上限・古い revision）
-
-**Files:**
-- Test: `packages/core/domain/test/Review.story.test.ts`
-
-Saga と集約は Task 5・7 で実装済み。ここでは各分岐を Story で固定する。
-
-- [ ] **Step 1: テストを書く**
-
-`packages/core/domain/test/Review.story.test.ts`:
-```ts
-import { Story } from "@alchemy.run/domain/Story";
-import { it } from "@effect/vitest";
-import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { RejectEpisode } from "../src/Episode/RejectEpisode.command.ts";
-import {
-  RequestRevision,
-  RevisionLimitReached,
-  RevisionRequested,
-} from "../src/Episode/RequestRevision.command.ts";
-import { EpisodeRejected, ScriptApproved } from "../src/Episode/SharedEvents.ts";
-import { StaleRevision } from "../src/Episode/StaleRevision.rejection.ts";
-import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
-import { collectAndSelect, finishAfterScript, requestEpisode, writeForReview } from "./steps.ts";
-
-it.effect("運用者が却下すると、Saga は中断される", () =>
-  makeStory().story(
-    ...requestEpisode(settings()),
-    ...collectAndSelect(),
-    ...writeForReview(1, null),
-    Story.when(new RejectEpisode({ runId: RUN, reason: "材料不足", by: "op" })),
-    Story.then(ep, new EpisodeRejected({ attempt: 1, reason: "材料不足", by: "op" })),
-    Story.saga(ProduceEpisode, key(1), { _tag: "Interrupted" }),
-  ),
-);
-
-it.effect("レビュー期限が来たら、onTimeout=reject に従って却下する", () =>
-  makeStory().story(
-    Story.clock("2026-12-24T22:30:00Z"),
-    ...requestEpisode(settings({ onTimeout: "reject" })),
-    ...collectAndSelect(),
-    ...writeForReview(1, null),
-    Story.advance("119 minutes"),
-    Story.then(ep),
-    Story.advance("1 minute"),
-    Story.then(ep, new EpisodeRejected({ attempt: 1, reason: "review timed out", by: "timeout" })),
-    Story.saga(ProduceEpisode, key(1), { _tag: "Interrupted" }),
-  ),
-);
-
-it.effect("onTimeout=approve なら、期限で自動承認して先に進む", () =>
-  makeStory().story(
-    Story.clock("2026-12-24T22:30:00Z"),
-    ...requestEpisode(settings({ onTimeout: "approve" })),
-    ...collectAndSelect(),
-    ...writeForReview(1, null),
-    Story.advance("120 minutes"),
-    Story.then(
-      ep,
-      new ScriptApproved({ attempt: 1, revision: 1, by: "timeout" }),
-      new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) }),
-    ),
-    ...finishAfterScript(),
-  ),
-);
-
-it.effect("承認したあとに期限が来ても何も起きない", () =>
-  makeStory().story(
-    Story.clock("2026-12-24T22:30:00Z"),
-    ...requestEpisode(settings()),
-    ...collectAndSelect(),
-    ...writeForReview(1, null),
-    Story.when(new ApproveScript({ runId: RUN, revision: 1, by: "op" })),
-    Story.then(
-      ep,
-      new ScriptApproved({ attempt: 1, revision: 1, by: "op" }),
-      new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) }),
-    ),
-    ...finishAfterScript(),
-    Story.advance("3 hours"),
-    Story.then(ep),
-  ),
-);
-
-it.effect("差し戻しの上限を超えると拒否される", () =>
-  makeStory().story(
-    ...requestEpisode(settings({ maxRevisions: 1 })),
-    ...collectAndSelect(),
-    ...writeForReview(1, null),
-    Story.when(new RequestRevision({ runId: RUN, revision: 1, comment: "直して", by: "op" })),
-    Story.then(ep, new RevisionRequested({ attempt: 1, revision: 1, comment: "直して", by: "op" })),
-    ...writeForReview(2, "直して"),
-    Story.when(new RequestRevision({ runId: RUN, revision: 2, comment: "もう一度", by: "op" })),
-    Story.rejected(new RevisionLimitReached({ maxRevisions: 1 })),
-    Story.when(new RejectEpisode({ runId: RUN, reason: "上限", by: "op" })),
-    Story.then(ep, new EpisodeRejected({ attempt: 1, reason: "上限", by: "op" })),
-    Story.saga(ProduceEpisode, key(1), { _tag: "Interrupted" }),
-  ),
-);
-
-it.effect("古い revision の承認は拒否される", () =>
-  makeStory().story(
-    ...requestEpisode(settings()),
-    ...collectAndSelect(),
-    ...writeForReview(1, null),
-    Story.when(new RequestRevision({ runId: RUN, revision: 1, comment: "直して", by: "op" })),
-    Story.then(ep, new RevisionRequested({ attempt: 1, revision: 1, comment: "直して", by: "op" })),
-    ...writeForReview(2, "直して"),
-    Story.when(new ApproveScript({ runId: RUN, revision: 1, by: "op" })),
-    Story.rejected(new StaleRevision({ current: 2 })),
-    Story.when(new ApproveScript({ runId: RUN, revision: 2, by: "op" })),
-    Story.then(
-      ep,
-      new ScriptApproved({ attempt: 1, revision: 2, by: "op" }),
-      new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(2) }),
-    ),
-    ...finishAfterScript(),
-  ),
-);
-```
-
-- [ ] **Step 2: テストを実行**
-
-Run: `pnpm --filter @vf/domain test -- Review`
-Expected: PASS（6件）。失敗した場合は Story の報告に従う。
-- 中断された Saga の finalizer は MarkFailed を送るが、Rejected 状態なので `[]` が返り、イベントは増えない。Story が `EpisodeFailed` を報告した場合は、`MarkFailed` の decide の `isActive` 判定を見直す。
-- `Story.advance` で予約コマンドが発火しない場合は、`Story.clock` を最初の `when` より前に置いているかを確認する。
-
-- [ ] **Step 3: コミット**
-
-```bash
-git add packages/core/domain/test/Review.story.test.ts
-git commit -m "test(domain): レビューの却下・タイムアウト・上限・古い revision を Story で固定"
-```
-
----
-
-### Task 9: ジョブの Story（再試行・期限・古い結果・恒久的失敗）
-
-**Files:**
-- Test: `packages/core/domain/test/Jobs.story.test.ts`
-
-- [ ] **Step 1: テストを書く**
-
-`packages/core/domain/test/Jobs.story.test.ts`:
-```ts
-import { Story } from "@alchemy.run/domain/Story";
-import { it } from "@effect/vitest";
-import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { JobFinished } from "../src/Episode/SharedEvents.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
-import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
-import {
-  collectAndSelect,
-  packageAndPublish,
-  renderStarts,
-  renderSucceeds,
-  requestEpisode,
-} from "./steps.ts";
-
-/** ゲート OFF で、Render の直前まで進める。 */
-const upToRender = (maxAttempts = 2) => [
-  ...requestEpisode(settings({ gate: false, maxAttempts })),
-  ...collectAndSelect(),
-  Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
-  Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
-  Story.then(ep, new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) })),
-  Story.call(Studio.narrate, { runId: RUN }),
-  Story.succeed(Studio.narrate, { artifacts: ART.voice }),
-  Story.then(ep, new StageCompleted({ attempt: 1, stage: "voice", artifacts: ART.voice })),
-  Story.call(Studio.resolveVisuals, { runId: RUN }),
-  Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
-  Story.then(
-    ep,
-    new StageCompleted({ attempt: 1, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
-  ),
-];
-
-const transientFailure = { _tag: "Failed" as const, reason: "container lost", transient: true };
-
-it.effect("一時的な失敗のあと、2回目のジョブで成功する", () =>
-  makeStory().story(
-    ...upToRender(),
-    ...renderStarts(1, 1),
-    Story.when(
-      new RecordJobResult({ runId: RUN, attempt: 1, job: "render", jobAttempt: 1, result: transientFailure }),
-    ),
-    Story.then(ep, new JobFinished({ attempt: 1, job: "render", jobAttempt: 1, result: transientFailure })),
-    ...renderSucceeds(1, 2),
-    ...packageAndPublish(1),
-  ),
-);
-
-it.effect("期限までに結果が来なければ一時的失敗として再試行し、古い結果は無視する", () =>
-  makeStory().story(
-    Story.clock("2026-12-24T22:30:00Z"),
-    ...upToRender(),
-    ...renderStarts(1, 1),
-    Story.advance("60 minutes"),
-    Story.then(
-      ep,
-      new JobFinished({
-        attempt: 1,
-        job: "render",
-        jobAttempt: 1,
-        result: { _tag: "Failed", reason: "deadline exceeded", transient: true },
-      }),
-    ),
-    ...renderStarts(1, 2),
-    // 1回目のジョブから遅れて届いた結果は無視される
-    Story.when(
-      new RecordJobResult({
-        runId: RUN,
-        attempt: 1,
-        job: "render",
-        jobAttempt: 1,
-        result: { _tag: "Succeeded", artifacts: ART.render },
-      }),
-    ),
-    Story.then(ep),
-    Story.when(
-      new RecordJobResult({
-        runId: RUN,
-        attempt: 1,
-        job: "render",
-        jobAttempt: 2,
-        result: { _tag: "Succeeded", artifacts: ART.render },
-      }),
-    ),
-    Story.then(
-      ep,
-      new JobFinished({
-        attempt: 1,
-        job: "render",
-        jobAttempt: 2,
-        result: { _tag: "Succeeded", artifacts: ART.render },
-      }),
-      new StageCompleted({ attempt: 1, stage: "render", artifacts: ART.render }),
-    ),
-    ...packageAndPublish(1),
-  ),
-);
-
-it.effect("恒久的な失敗なら、再試行せずに Episode を失敗にする", () => {
-  const permanent = { _tag: "Failed" as const, reason: "codec error", transient: false };
-  return makeStory().story(
-    ...upToRender(),
-    ...renderStarts(1, 1),
-    Story.when(
-      new RecordJobResult({ runId: RUN, attempt: 1, job: "render", jobAttempt: 1, result: permanent }),
-    ),
-    Story.then(
-      ep,
-      new JobFinished({ attempt: 1, job: "render", jobAttempt: 1, result: permanent }),
-      new EpisodeFailed({ attempt: 1, stage: "render", reason: "render: codec error" }),
-    ),
-    Story.saga(ProduceEpisode, key(1), {
-      _tag: "Rejected",
-      rejection: new StageFailure({ reason: "render: codec error", transient: false }),
-    }),
-  );
-});
-
-it.effect("最大試行回数に達したら、一時的失敗でも Episode を失敗にする", () =>
-  makeStory().story(
-    ...upToRender(1),
-    ...renderStarts(1, 1),
-    Story.when(
-      new RecordJobResult({ runId: RUN, attempt: 1, job: "render", jobAttempt: 1, result: transientFailure }),
-    ),
-    Story.then(
-      ep,
-      new JobFinished({ attempt: 1, job: "render", jobAttempt: 1, result: transientFailure }),
-      new EpisodeFailed({ attempt: 1, stage: "render", reason: "render: container lost" }),
-    ),
-    Story.saga(ProduceEpisode, key(1), {
-      _tag: "Rejected",
-      rejection: new StageFailure({ reason: "render: container lost", transient: false }),
-    }),
-  ),
-);
-```
-
-- [ ] **Step 2: テストを実行**
-
-Run: `pnpm --filter @vf/domain test -- Jobs`
-Expected: PASS（4件）
-
-- [ ] **Step 3: コミット**
-
-```bash
-git add packages/core/domain/test/Jobs.story.test.ts
-git commit -m "test(domain): レンダリングジョブの再試行・期限・古い結果・恒久的失敗を Story で固定"
-```
-
----
-
-### Task 10: 失敗と再開の Story
-
-**Files:**
-- Test: `packages/core/domain/test/Failure.story.test.ts`
-
-- [ ] **Step 1: テストを書く**
-
-`packages/core/domain/test/Failure.story.test.ts`:
-```ts
-import { Story } from "@alchemy.run/domain/Story";
-import { it } from "@effect/vitest";
-import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
-import { EpisodeRetried, RetryEpisode } from "../src/Episode/RetryEpisode.command.ts";
-import { JobFinished } from "../src/Episode/SharedEvents.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
-import { ART, ep, key, makeStory, PACK, RUN, settings, WINDOW } from "./fixtures.ts";
-import {
-  collectAndSelect,
-  packageAndPublish,
-  renderStarts,
-  renderSucceeds,
-  requestEpisode,
-} from "./steps.ts";
-
-it.effect("一時的な失敗は同じステップの中でリトライする", () =>
-  makeStory().story(
-    ...requestEpisode(settings({ gate: false })),
-    Story.call(Newsroom.collect, { runId: RUN }),
-    Story.fail(Newsroom.collect, new StageFailure({ reason: "rate limited", transient: true })),
-    Story.call(Newsroom.collect, { runId: RUN }),
-    Story.succeed(Newsroom.collect, { artifacts: ART.collect }),
-    Story.then(ep, new StageCompleted({ attempt: 1, stage: "collect", artifacts: ART.collect })),
-    Story.call(Newsroom.select, { runId: RUN }),
-    Story.fail(Newsroom.select, new StageFailure({ reason: "no topics", transient: false })),
-    Story.then(ep, new EpisodeFailed({ attempt: 1, stage: "select", reason: "no topics" })),
-    Story.saga(ProduceEpisode, key(1), {
-      _tag: "Rejected",
-      rejection: new StageFailure({ reason: "no topics", transient: false }),
-    }),
-  ),
-);
-
-it.effect("RetryEpisode は失敗したステージから再開し、それ以前の成果物を再利用する", () => {
-  const s = settings({ gate: false, maxAttempts: 1 });
-  const permanent = { _tag: "Failed" as const, reason: "codec error", transient: false };
-  const reused = [
-    { stage: "collect" as const, artifacts: ART.collect },
-    { stage: "select" as const, artifacts: ART.select },
-    { stage: "script" as const, artifacts: ART.script(1) },
-    { stage: "voice" as const, artifacts: ART.voice },
-    { stage: "resolveVisuals" as const, artifacts: ART.resolveVisuals },
-  ];
-  return makeStory().story(
-    ...requestEpisode(s),
-    ...collectAndSelect(),
-    Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
-    Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
-    Story.then(ep, new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) })),
-    Story.call(Studio.narrate, { runId: RUN }),
-    Story.succeed(Studio.narrate, { artifacts: ART.voice }),
-    Story.then(ep, new StageCompleted({ attempt: 1, stage: "voice", artifacts: ART.voice })),
-    Story.call(Studio.resolveVisuals, { runId: RUN }),
-    Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
-    Story.then(
-      ep,
-      new StageCompleted({ attempt: 1, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
-    ),
-    ...renderStarts(1, 1),
-    Story.when(
-      new RecordJobResult({ runId: RUN, attempt: 1, job: "render", jobAttempt: 1, result: permanent }),
-    ),
-    Story.then(
-      ep,
-      new JobFinished({ attempt: 1, job: "render", jobAttempt: 1, result: permanent }),
-      new EpisodeFailed({ attempt: 1, stage: "render", reason: "render: codec error" }),
-    ),
-    Story.saga(ProduceEpisode, key(1), {
-      _tag: "Rejected",
-      rejection: new StageFailure({ reason: "render: codec error", transient: false }),
-    }),
-    // 再開: attempt 2 は render から。collect〜resolveVisuals は呼ばれない。
-    Story.when(new RetryEpisode({ runId: RUN, fromStage: null })),
-    Story.then(
-      ep,
-      new EpisodeRetried({
-        attempt: 2,
-        packId: PACK,
-        window: WINDOW,
-        settings: s,
-        revision: 1,
-        resumeFrom: "render",
-        completed: reused,
-      }),
-    ),
-    ...renderSucceeds(2, 1),
-    ...packageAndPublish(2),
-  );
-});
-
-it.effect("fromStage を指定すると、そのステージからやり直す", () => {
-  const s = settings({ gate: false });
-  return makeStory().story(
-    ...requestEpisode(s),
-    Story.call(Newsroom.collect, { runId: RUN }),
-    Story.succeed(Newsroom.collect, { artifacts: ART.collect }),
-    Story.then(ep, new StageCompleted({ attempt: 1, stage: "collect", artifacts: ART.collect })),
-    Story.call(Newsroom.select, { runId: RUN }),
-    Story.fail(Newsroom.select, new StageFailure({ reason: "bad", transient: false })),
-    Story.then(ep, new EpisodeFailed({ attempt: 1, stage: "select", reason: "bad" })),
-    Story.saga(ProduceEpisode, key(1), {
-      _tag: "Rejected",
-      rejection: new StageFailure({ reason: "bad", transient: false }),
-    }),
-    Story.when(new RetryEpisode({ runId: RUN, fromStage: "collect" })),
-    Story.then(
-      ep,
-      new EpisodeRetried({
-        attempt: 2,
-        packId: PACK,
-        window: WINDOW,
-        settings: s,
-        revision: 1,
-        resumeFrom: "collect",
-        completed: [],
-      }),
-    ),
-    ...collectAndSelect(2),
-    Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
-    Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
-    Story.then(ep, new StageCompleted({ attempt: 2, stage: "script", artifacts: ART.script(1) })),
-    Story.call(Studio.narrate, { runId: RUN }),
-    Story.succeed(Studio.narrate, { artifacts: ART.voice }),
-    Story.then(ep, new StageCompleted({ attempt: 2, stage: "voice", artifacts: ART.voice })),
-    Story.call(Studio.resolveVisuals, { runId: RUN }),
-    Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
-    Story.then(
-      ep,
-      new StageCompleted({ attempt: 2, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
-    ),
-    ...renderSucceeds(2, 1),
-    ...packageAndPublish(2),
-  );
-});
-```
-
-- [ ] **Step 2: テストを実行**
-
-Run: `pnpm --filter @vf/domain test -- Failure`
-Expected: PASS（3件）
-
-- [ ] **Step 3: コミット**
-
-```bash
-git add packages/core/domain/test/Failure.story.test.ts
-git commit -m "test(domain): ステージの失敗・リトライ・RetryEpisode による再開を Story で固定"
-```
-
----
-
-### Task 11: PublishGate と拒否の Story
-
-**Files:**
-- Test: `packages/core/domain/test/Publish.story.test.ts`, `packages/core/domain/test/Rejections.story.test.ts`
-
-- [ ] **Step 1: テストを書く**
-
-`packages/core/domain/test/Publish.story.test.ts`:
-```ts
-import { Story } from "@alchemy.run/domain/Story";
-import { it } from "@effect/vitest";
-import {
-  ApprovePublish,
-  NotAwaitingPublish,
-  PublishApproved,
-} from "../src/Episode/ApprovePublish.command.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { PublishApprovalRequested } from "../src/Episode/SubmitForPublish.command.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
-import { ART, ep, makeStory, RUN, settings } from "./fixtures.ts";
-import { collectAndSelect, publish, renderSucceeds, requestEpisode } from "./steps.ts";
-
-it.effect("PublishGate が有効なら、承認されるまで公開しない", () =>
-  makeStory().story(
-    ...requestEpisode(settings({ gate: false, publishGate: true })),
-    ...collectAndSelect(),
-    Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
-    Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
-    Story.then(ep, new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) })),
-    // 公開待ちになる前の承認は拒否される
-    Story.when(new ApprovePublish({ runId: RUN, by: "op" })),
-    Story.rejected(new NotAwaitingPublish()),
-    Story.call(Studio.narrate, { runId: RUN }),
-    Story.succeed(Studio.narrate, { artifacts: ART.voice }),
-    Story.then(ep, new StageCompleted({ attempt: 1, stage: "voice", artifacts: ART.voice })),
-    Story.call(Studio.resolveVisuals, { runId: RUN }),
-    Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
-    Story.then(
-      ep,
-      new StageCompleted({ attempt: 1, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
-    ),
-    ...renderSucceeds(1, 1),
-    Story.call(Studio.package, { runId: RUN }),
-    Story.succeed(Studio.package, { artifacts: ART.package }),
-    Story.then(
-      ep,
-      new StageCompleted({ attempt: 1, stage: "package", artifacts: ART.package }),
-      new PublishApprovalRequested({ attempt: 1 }),
-    ),
-    Story.when(new ApprovePublish({ runId: RUN, by: "op" })),
-    Story.then(ep, new PublishApproved({ attempt: 1, by: "op" })),
-    ...publish(1),
-  ),
-);
-```
-
-`packages/core/domain/test/Rejections.story.test.ts`（イベントを起こさない拒否だけを `given` で検証する。`given` は Policy を起動しない）:
-```ts
-import { Story } from "@alchemy.run/domain/Story";
-import { it } from "@effect/vitest";
-import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
-import { NotAwaitingReview } from "../src/Episode/NotAwaitingReview.rejection.ts";
-import { EpisodePublished } from "../src/Episode/RecordPublished.command.ts";
-import {
-  AlreadyTerminal,
-  NotRequested,
-  RejectEpisode,
-} from "../src/Episode/RejectEpisode.command.ts";
-import {
-  AlreadyRequested,
-  EpisodeRequested,
-  RequestEpisode,
-} from "../src/Episode/RequestEpisode.command.ts";
-import { NotFailed, RetryEpisode } from "../src/Episode/RetryEpisode.command.ts";
-import { ep, makeStory, PACK, RUN, settings, WINDOW } from "./fixtures.ts";
-
-const requested = new EpisodeRequested({
-  packId: PACK,
-  window: WINDOW,
-  settings: settings(),
-  trigger: "cron",
-});
-
-it.effect("同じ runId の RequestEpisode は1度しか受け付けない", () =>
-  makeStory().story(
-    Story.given(ep, requested),
-    Story.when(
-      new RequestEpisode({ runId: RUN, packId: PACK, window: WINDOW, settings: settings(), trigger: "manual" }),
-    ),
-    Story.rejected(new AlreadyRequested()),
-  ),
-);
-
-it.effect("レビュー待ちでなければ承認できない", () =>
-  makeStory().story(
-    Story.given(ep, requested),
-    Story.when(new ApproveScript({ runId: RUN, revision: 1, by: "op" })),
-    Story.rejected(new NotAwaitingReview()),
-  ),
-);
-
-it.effect("未開始の Episode は却下できない", () =>
-  makeStory().story(
-    Story.when(new RejectEpisode({ runId: RUN, reason: "x", by: "op" })),
-    Story.rejected(new NotRequested()),
-  ),
-);
-
-it.effect("公開済みの Episode は却下できない", () =>
-  makeStory().story(
-    Story.given(ep, requested, new EpisodePublished({ attempt: 1, videoIds: ["yt"] })),
-    Story.when(new RejectEpisode({ runId: RUN, reason: "x", by: "op" })),
-    Story.rejected(new AlreadyTerminal()),
-  ),
-);
-
-it.effect("失敗していない Episode は再開できない", () =>
-  makeStory().story(
-    Story.given(ep, requested),
-    Story.when(new RetryEpisode({ runId: RUN, fromStage: null })),
-    Story.rejected(new NotFailed()),
-  ),
-);
-```
-
-- [ ] **Step 2: テストを実行**
-
-Run: `pnpm --filter @vf/domain test -- Publish Rejections`
-Expected: PASS（6件）
-
-- [ ] **Step 3: コミット**
-
-```bash
-git add packages/core/domain/test/Publish.story.test.ts packages/core/domain/test/Rejections.story.test.ts
-git commit -m "test(domain): PublishGate と各コマンドの拒否を Story で固定"
-```
-
----
-
-### Task 12: 状態の View と運用 API
+### Task 8: 状態の View と運用 API
 
 **Files:**
 - Create: `packages/core/domain/src/Episode/EpisodeStatus.view.ts`, `packages/core/domain/src/OperatorApi.api.ts`, `packages/core/domain/src/JobsApi.api.ts`
@@ -3351,45 +2733,7 @@ git commit -m "feat(domain): EpisodeStatus View と運用・ジョブ用の Api 
 
 ---
 
-### Task 13: Verify（集約の規則、時間制限あり）
-
-**Files:**
-- Test: `packages/core/domain/test/Episode.verify.test.ts`
-
-- [ ] **Step 1: テストを書く**
-
-`packages/core/domain/test/Episode.verify.test.ts`:
-```ts
-import * as Verify from "@alchemy.run/domain/Verify";
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import { it } from "@effect/vitest";
-import * as Effect from "effect/Effect";
-import { Episode } from "../src/Episode/Episode.aggregate.ts";
-
-it.effect(
-  "Episode は §6.3 の規則を守る",
-  () => Verify.aggregate(Episode).pipe(Effect.provide(NodeServices.layer)),
-  120_000,
-);
-```
-
-- [ ] **Step 2: テストを実行**
-
-Run: `pnpm --filter @vf/domain test -- verify`
-Expected: PASS。規則が破れる場合、Verify は破る最短のコマンド列を表示する。その列を読み、`decide` の該当分岐を直す（規則を弱めて通すのは禁止）。
-
-**時間制限:** このタスクに30分以上かかる場合、または規則が `proved` にならず `checked` に留まる場合でも、テストが PASS していれば次に進んでよい。`proved` に上げる作業はこのサブプロジェクトの範囲外とする。
-
-- [ ] **Step 3: コミット**
-
-```bash
-git add packages/core/domain/test/Episode.verify.test.ts
-git commit -m "test(domain): Episode の invariants と transitions を Verify で検証"
-```
-
----
-
-### Task 14: adapters パッケージ（ArtifactStore・JobToken・LogNotifier）
+### Task 9: adapters パッケージ（ArtifactStore・JobToken・LogNotifier）
 
 **Files:**
 - Create: `packages/core/adapters/package.json`, `tsconfig.json`, `vitest.config.ts`
@@ -3406,7 +2750,7 @@ git commit -m "test(domain): Episode の invariants と transitions を Verify �
   "type": "module",
   "sideEffects": false,
   "exports": { "./*": "./src/*.ts" },
-  "scripts": { "test": "vitest run" },
+  "scripts": { "test": "vitest run", "typecheck": "tsc -p ." },
   "dependencies": {
     "@vf/domain": "workspace:*",
     "alchemy": "catalog:",
@@ -3424,8 +2768,7 @@ git commit -m "test(domain): Episode の invariants と transitions を Verify �
 {
   "extends": "../../../tsconfig.base.json",
   "include": ["src/**/*.ts", "test/**/*.ts", "vitest.config.ts"],
-  "compilerOptions": { "lib": ["ESNext", "DOM"] },
-  "references": [{ "path": "../domain" }]
+  "compilerOptions": { "lib": ["ESNext", "DOM"] }
 }
 ```
 
@@ -3645,7 +2988,7 @@ git commit -m "feat(adapters): ArtifactStore ポート、ジョブ用の署名�
 
 ---
 
-### Task 15: fx-daily ジャンルパック（コア項目）
+### Task 10: fx-daily ジャンルパック（コア項目）
 
 **Files:**
 - Create: `packages/genres/fx-daily/package.json`, `tsconfig.json`, `vitest.config.ts`, `src/fxDaily.ts`
@@ -3661,7 +3004,7 @@ git commit -m "feat(adapters): ArtifactStore ポート、ジョブ用の署名�
   "type": "module",
   "sideEffects": false,
   "exports": { "./*": "./src/*.ts" },
-  "scripts": { "test": "vitest run" },
+  "scripts": { "test": "vitest run", "typecheck": "tsc -p ." },
   "dependencies": { "@vf/domain": "workspace:*", "effect": "catalog:" },
   "devDependencies": { "@effect/vitest": "catalog:", "vitest": "catalog:" }
 }
@@ -3671,8 +3014,7 @@ git commit -m "feat(adapters): ArtifactStore ポート、ジョブ用の署名�
 ```json
 {
   "extends": "../../../tsconfig.base.json",
-  "include": ["src/**/*.ts", "test/**/*.ts", "vitest.config.ts"],
-  "references": [{ "path": "../../core/domain" }]
+  "include": ["src/**/*.ts", "test/**/*.ts", "vitest.config.ts"]
 }
 ```
 
@@ -3754,7 +3096,7 @@ git commit -m "feat(genre-fx-daily): FX 日次パックのコア項目を追加"
 
 ---
 
-### Task 16: pipeline アプリ（認証・cron・stub アダプタ）
+### Task 11: pipeline アプリ（認証・cron・stub アダプタ）
 
 **Files:**
 - Create: `apps/pipeline/package.json`, `tsconfig.json`, `vitest.config.ts`
@@ -3770,7 +3112,7 @@ git commit -m "feat(genre-fx-daily): FX 日次パックのコア項目を追加"
   "private": true,
   "type": "module",
   "exports": { "./*": "./src/*.ts" },
-  "scripts": { "test": "vitest run" },
+  "scripts": { "test": "vitest run", "typecheck": "tsc -p ." },
   "dependencies": {
     "@alchemy.run/cloudflare": "catalog:",
     "@alchemy.run/domain": "catalog:",
@@ -3794,12 +3136,7 @@ git commit -m "feat(genre-fx-daily): FX 日次パックのコア項目を追加"
 {
   "extends": "../../tsconfig.base.json",
   "include": ["src/**/*.ts", "test/**/*.ts", "vitest.config.ts"],
-  "compilerOptions": { "lib": ["ESNext", "DOM"], "types": ["@cloudflare/workers-types"] },
-  "references": [
-    { "path": "../../packages/core/domain" },
-    { "path": "../../packages/core/adapters" },
-    { "path": "../../packages/genres/fx-daily" }
-  ]
+  "compilerOptions": { "lib": ["ESNext", "DOM"], "types": ["@cloudflare/workers-types"] }
 }
 ```
 
@@ -4026,7 +3363,7 @@ export const StubNewsroom = Newsroom.toLayer(
 export const StubStudio = Studio.toLayer(
   Effect.gen(function* () {
     const store = yield* ArtifactStore;
-    const secret = yield* Config.redacted("JOB_TOKEN_SECRET");
+    const secret = yield* Config.Redacted("JOB_TOKEN_SECRET");
     const put = (runId: string, name: string) =>
       placeholder(runId, name, {}).pipe(Effect.provideService(ArtifactStore, store));
     return {
@@ -4079,7 +3416,7 @@ git commit -m "feat(pipeline): パックのレジストリ、cron の開始判�
 
 ---
 
-### Task 17: Worker とスタック定義
+### Task 12: Worker とスタック定義
 
 **Files:**
 - Create: `apps/pipeline/src/PipelineWorker.ts`, `alchemy.run.ts`
@@ -4140,9 +3477,9 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
   "PipelineWorker",
   { main: import.meta.url },
   Effect.gen(function* () {
-    const accessIssuer = yield* Config.string("ACCESS_ISSUER");
-    const accessAudience = yield* Config.string("ACCESS_AUD");
-    const jobSecret = yield* Config.redacted("JOB_TOKEN_SECRET");
+    const accessIssuer = yield* Config.String("ACCESS_ISSUER");
+    const accessAudience = yield* Config.String("ACCESS_AUD");
+    const jobSecret = yield* Config.Redacted("JOB_TOKEN_SECRET");
     const verifyOperator = makeAccessVerifier({ issuer: accessIssuer, audience: accessAudience });
 
     // 30分おき: 開始すべき Episode を起動する（同じ runId は AlreadyRequested で冪等）。
@@ -4212,7 +3549,7 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
 
 注（ベータ API との差分の扱い）:
 - `toHttpApi` が返す app に、運用 API のパスの接頭辞 `/api` を付ける方法は、`hosting.md` の「Plain HTTP and OpenAPI」の節と `packages/domain/src/Http.ts` の options（`prefix` など）を確認する。接頭辞を付けられない場合は、`/api` を外してリクエストを転送する。
-- `Config.string("ACCESS_ISSUER")` などがランタイムの env から読めない場合は、`examples/cloudflare-dev/src/EffectWorker.ts` の env の読み方に合わせる。
+- `Config.String("ACCESS_ISSUER")` などがランタイムの env から読めない場合は、`examples/cloudflare-dev/src/EffectWorker.ts` の env の読み方に合わせる。
 - `runId: ... as never` は、ブランド型 `RunId` への変換。`RunId.make(claims.value.runId)` で書けるならそちらにする（`@vf/domain/Episode/Episode.id` を import する）。
 
 - [ ] **Step 2: スタックを作成**
@@ -4241,9 +3578,23 @@ export default Alchemy.Stack(
 
 注: Worker の env（`ACCESS_ISSUER` / `ACCESS_AUD` / `JOB_TOKEN_SECRET`）は、`examples/cloudflare-dev/alchemy.run.ts` の `MY_SECRET: Config.Redacted("MY_SECRET")` と同じ方法で、Worker の props の `env` に渡す。Worker を props で定義する形（Effect の init を別ファイルにする形）が必要な場合は、`examples/cloudflare-domain/packages/server/src/BankWorker.ts` と `alchemy.run.ts` の組み合わせに合わせて構成し直す。
 
-- [ ] **Step 3: 型チェックと全テスト**
+- [ ] **Step 3: スタックの型チェックとルートの依存を追加**
 
-Run: `pnpm check`
+`tsconfig.stack.json` を作成:
+```json
+{
+  "extends": "./tsconfig.base.json",
+  "include": ["alchemy.run.ts"],
+  "compilerOptions": { "lib": ["ESNext", "DOM"], "types": ["@cloudflare/workers-types"] }
+}
+```
+
+ルートの `package.json` を2か所変更する。`dependencies` に `"@vf/pipeline": "workspace:*"` を追加し、`typecheck` スクリプトを次にする（`pnpm -r` はルートを含まないので、スタックは別に検査する）:
+```json
+    "typecheck": "pnpm -r --if-present typecheck && tsc -p tsconfig.stack.json",
+```
+
+Run: `pnpm install && pnpm check`
 Expected: format・lint・型チェック・全テストが通る。
 
 - [ ] **Step 4: ローカルで起動して確認**
@@ -4254,19 +3605,21 @@ Expected: workerd 上で Worker が起動する。`curl -i http://localhost:<por
 - [ ] **Step 5: コミット**
 
 ```bash
-git add apps/pipeline/src/PipelineWorker.ts alchemy.run.ts
+git add apps/pipeline/src/PipelineWorker.ts alchemy.run.ts tsconfig.stack.json package.json pnpm-lock.yaml
 git commit -m "feat(pipeline): Worker（cron・運用 API・ジョブコールバック）とスタック定義を追加"
 ```
 
 ---
 
-### Task 18: dev への配備と spike 4 の E2E、spec の更新
+### Task 13: dev への配備と spike 4 の E2E
 
 **Files:**
-- Modify: `docs/superpowers/specs/2026-12-28-video-factory-design.md`（§3.3、§5.4、§6.2、§11 の spike 4 の結果）
+- Modify: `docs/superpowers/specs/2026-12-28-video-factory-design.md`（§11 の spike 4 の結果）
 - Create: `docs/runbooks/dev-e2e.md`
 
-この Task は Cloudflare アカウントに対する操作を含むので、ユーザーの立ち会いのもとで行う。
+この Task は Cloudflare アカウントに対する操作を含むので、ユーザーの立ち会いのもとで行う。ベータ版の統合（Durable Objects でのホスト、cron、R2、シークレット、Access）が実地で動くかを、残りの Story（Task 14 以降）より先に確かめるため、ここに置いている。ここで判明した制約は、Task 14 以降に進む前にユーザーと共有する。
+
+コンテナの起動とコールバックの部分は、レンダラ（サブプロジェクト4）で確かめる。この Task では、stub がログに出すトークンを使ってコールバックを手動で送り、コールバックの経路だけを確かめる。
 
 - [ ] **Step 1: Cloudflare Access を設定（ダッシュボードで手動）**
 
@@ -4281,7 +3634,7 @@ git commit -m "feat(pipeline): Worker（cron・運用 API・ジョブコール�
 export ACCESS_ISSUER="https://<team>.cloudflareaccess.com"
 export ACCESS_AUD="<AUD タグ>"
 export JOB_TOKEN_SECRET="$(openssl rand -hex 32)"
-pnpm deploy --stage dev
+pnpm run deploy --stage dev
 ```
 Expected: 出力の `url` に Worker の URL が表示される。
 
@@ -4298,15 +3651,661 @@ Expected: 出力の `url` に Worker の URL が表示される。
 7. R2 の `runs/<runId>/` 以下にプレースホルダの JSON が並んでいることを確認。
 8. cron: 次の NY クローズの30分後に `fx-daily:<取引日>` の Episode が自動で作られ、レビュー待ちになることを確認（翌日に確認してよい）。
 
-- [ ] **Step 4: spec を更新**
+- [ ] **Step 4: spec に spike 4 の結果を追記**
 
-`docs/superpowers/specs/2026-12-28-video-factory-design.md` に、この計画の冒頭「spec からの変更」の各項目を反映する。§6.2 の表はこの計画の Task 5 のコマンド一覧に置き換え、§11 の spike 4 に結果（成功 / 判明した制約）を追記する。
+`docs/superpowers/specs/2026-12-28-video-factory-design.md` の §11 の spike 4 に、結果（成功したこと、判明した制約、Task 12 の注に従って変えた点）を追記する。
 
 - [ ] **Step 5: コミット**
 
 ```bash
 git add docs/superpowers/specs/2026-12-28-video-factory-design.md docs/runbooks/dev-e2e.md
-git commit -m "docs: コア骨格の実装に合わせて spec を更新し、dev E2E の runbook を追加"
+git commit -m "docs: dev E2E の runbook と spike 4 の結果を追加"
+```
+
+---
+
+### Task 14: レビューの Story（却下・タイムアウト・上限・古い revision）
+
+**Files:**
+- Test: `packages/core/domain/test/Review.story.test.ts`
+
+Saga と集約は Task 5・7 で実装済み。ここでは各分岐を Story で固定する。
+
+- [ ] **Step 1: テストを書く**
+
+`packages/core/domain/test/Review.story.test.ts`:
+```ts
+import { Story } from "@alchemy.run/domain/Story";
+import { it } from "@effect/vitest";
+import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
+import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
+import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
+import { RejectEpisode } from "../src/Episode/RejectEpisode.command.ts";
+import {
+  RequestRevision,
+  RevisionLimitReached,
+  RevisionRequested,
+} from "../src/Episode/RequestRevision.command.ts";
+import { EpisodeRejected, ScriptApproved } from "../src/Episode/SharedEvents.ts";
+import { StaleRevision } from "../src/Episode/StaleRevision.rejection.ts";
+import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
+import { collectAndSelect, finishAfterScript, requestEpisode, writeForReview } from "./steps.ts";
+
+it.effect("運用者が却下すると、Saga は中断される", () =>
+  makeStory().story(
+    ...requestEpisode(settings()),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.when(new RejectEpisode({ runId: RUN, reason: "材料不足", by: "op" })),
+    Story.then(ep, new EpisodeRejected({ attempt: 1, reason: "材料不足", by: "op" })),
+    Story.saga(ProduceEpisode, key(1), { _tag: "Interrupted" }),
+  ),
+);
+
+it.effect("レビュー期限が来たら、onTimeout=reject に従って却下する", () =>
+  makeStory().story(
+    Story.clock("2026-12-24T22:30:00Z"),
+    ...requestEpisode(settings({ onTimeout: "reject" })),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.advance("119 minutes"),
+    Story.then(ep),
+    Story.advance("1 minute"),
+    Story.then(ep, new EpisodeRejected({ attempt: 1, reason: "review timed out", by: "timeout" })),
+    Story.saga(ProduceEpisode, key(1), { _tag: "Interrupted" }),
+  ),
+);
+
+it.effect("onTimeout=approve なら、期限で自動承認して先に進む", () =>
+  makeStory().story(
+    Story.clock("2026-12-24T22:30:00Z"),
+    ...requestEpisode(settings({ onTimeout: "approve" })),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.advance("120 minutes"),
+    Story.then(
+      ep,
+      new ScriptApproved({ attempt: 1, revision: 1, by: "timeout" }),
+      new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) }),
+    ),
+    ...finishAfterScript(),
+  ),
+);
+
+it.effect("承認したあとに期限が来ても何も起きない", () =>
+  makeStory().story(
+    Story.clock("2026-12-24T22:30:00Z"),
+    ...requestEpisode(settings()),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.when(new ApproveScript({ runId: RUN, revision: 1, by: "op" })),
+    Story.then(
+      ep,
+      new ScriptApproved({ attempt: 1, revision: 1, by: "op" }),
+      new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) }),
+    ),
+    ...finishAfterScript(),
+    Story.advance("3 hours"),
+    Story.then(ep),
+  ),
+);
+
+it.effect("差し戻しの上限を超えると拒否される", () =>
+  makeStory().story(
+    ...requestEpisode(settings({ maxRevisions: 1 })),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.when(new RequestRevision({ runId: RUN, revision: 1, comment: "直して", by: "op" })),
+    Story.then(ep, new RevisionRequested({ attempt: 1, revision: 1, comment: "直して", by: "op" })),
+    ...writeForReview(2, "直して"),
+    Story.when(new RequestRevision({ runId: RUN, revision: 2, comment: "もう一度", by: "op" })),
+    Story.rejected(new RevisionLimitReached({ maxRevisions: 1 })),
+    Story.when(new RejectEpisode({ runId: RUN, reason: "上限", by: "op" })),
+    Story.then(ep, new EpisodeRejected({ attempt: 1, reason: "上限", by: "op" })),
+    Story.saga(ProduceEpisode, key(1), { _tag: "Interrupted" }),
+  ),
+);
+
+it.effect("古い revision の承認は拒否される", () =>
+  makeStory().story(
+    ...requestEpisode(settings()),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.when(new RequestRevision({ runId: RUN, revision: 1, comment: "直して", by: "op" })),
+    Story.then(ep, new RevisionRequested({ attempt: 1, revision: 1, comment: "直して", by: "op" })),
+    ...writeForReview(2, "直して"),
+    Story.when(new ApproveScript({ runId: RUN, revision: 1, by: "op" })),
+    Story.rejected(new StaleRevision({ current: 2 })),
+    Story.when(new ApproveScript({ runId: RUN, revision: 2, by: "op" })),
+    Story.then(
+      ep,
+      new ScriptApproved({ attempt: 1, revision: 2, by: "op" }),
+      new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(2) }),
+    ),
+    ...finishAfterScript(),
+  ),
+);
+```
+
+- [ ] **Step 2: テストを実行**
+
+Run: `pnpm --filter @vf/domain test -- Review`
+Expected: PASS（6件）。失敗した場合は Story の報告に従う。
+- 中断された Saga の finalizer は MarkFailed を送るが、Rejected 状態なので `[]` が返り、イベントは増えない。Story が `EpisodeFailed` を報告した場合は、`MarkFailed` の decide の `isActive` 判定を見直す。
+- `Story.advance` で予約コマンドが発火しない場合は、`Story.clock` を最初の `when` より前に置いているかを確認する。
+
+- [ ] **Step 3: コミット**
+
+```bash
+git add packages/core/domain/test/Review.story.test.ts
+git commit -m "test(domain): レビューの却下・タイムアウト・上限・古い revision を Story で固定"
+```
+
+---
+
+### Task 15: ジョブの Story（再試行・期限・古い結果・恒久的失敗）
+
+**Files:**
+- Test: `packages/core/domain/test/Jobs.story.test.ts`
+
+- [ ] **Step 1: テストを書く**
+
+`packages/core/domain/test/Jobs.story.test.ts`:
+```ts
+import { Story } from "@alchemy.run/domain/Story";
+import { it } from "@effect/vitest";
+import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
+import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
+import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
+import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
+import { JobFinished } from "../src/Episode/SharedEvents.ts";
+import { Newsroom } from "../src/Production/Newsroom.external.ts";
+import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
+import { Studio } from "../src/Production/Studio.external.ts";
+import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
+import {
+  collectAndSelect,
+  packageAndPublish,
+  renderStarts,
+  renderSucceeds,
+  requestEpisode,
+} from "./steps.ts";
+
+/** ゲート OFF で、Render の直前まで進める。 */
+const upToRender = (maxAttempts = 2) => [
+  ...requestEpisode(settings({ gate: false, maxAttempts })),
+  ...collectAndSelect(),
+  Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
+  Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
+  Story.then(ep, new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) })),
+  Story.call(Studio.narrate, { runId: RUN }),
+  Story.succeed(Studio.narrate, { artifacts: ART.voice }),
+  Story.then(ep, new StageCompleted({ attempt: 1, stage: "voice", artifacts: ART.voice })),
+  Story.call(Studio.resolveVisuals, { runId: RUN }),
+  Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
+  Story.then(
+    ep,
+    new StageCompleted({ attempt: 1, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
+  ),
+];
+
+const transientFailure = { _tag: "Failed" as const, reason: "container lost", transient: true };
+
+it.effect("一時的な失敗のあと、2回目のジョブで成功する", () =>
+  makeStory().story(
+    ...upToRender(),
+    ...renderStarts(1, 1),
+    Story.when(
+      new RecordJobResult({ runId: RUN, attempt: 1, job: "render", jobAttempt: 1, result: transientFailure }),
+    ),
+    Story.then(ep, new JobFinished({ attempt: 1, job: "render", jobAttempt: 1, result: transientFailure })),
+    ...renderSucceeds(1, 2),
+    ...packageAndPublish(1),
+  ),
+);
+
+it.effect("期限までに結果が来なければ一時的失敗として再試行し、古い結果は無視する", () =>
+  makeStory().story(
+    Story.clock("2026-12-24T22:30:00Z"),
+    ...upToRender(),
+    ...renderStarts(1, 1),
+    Story.advance("60 minutes"),
+    Story.then(
+      ep,
+      new JobFinished({
+        attempt: 1,
+        job: "render",
+        jobAttempt: 1,
+        result: { _tag: "Failed", reason: "deadline exceeded", transient: true },
+      }),
+    ),
+    ...renderStarts(1, 2),
+    // 1回目のジョブから遅れて届いた結果は無視される
+    Story.when(
+      new RecordJobResult({
+        runId: RUN,
+        attempt: 1,
+        job: "render",
+        jobAttempt: 1,
+        result: { _tag: "Succeeded", artifacts: ART.render },
+      }),
+    ),
+    Story.then(ep),
+    Story.when(
+      new RecordJobResult({
+        runId: RUN,
+        attempt: 1,
+        job: "render",
+        jobAttempt: 2,
+        result: { _tag: "Succeeded", artifacts: ART.render },
+      }),
+    ),
+    Story.then(
+      ep,
+      new JobFinished({
+        attempt: 1,
+        job: "render",
+        jobAttempt: 2,
+        result: { _tag: "Succeeded", artifacts: ART.render },
+      }),
+      new StageCompleted({ attempt: 1, stage: "render", artifacts: ART.render }),
+    ),
+    ...packageAndPublish(1),
+  ),
+);
+
+it.effect("恒久的な失敗なら、再試行せずに Episode を失敗にする", () => {
+  const permanent = { _tag: "Failed" as const, reason: "codec error", transient: false };
+  return makeStory().story(
+    ...upToRender(),
+    ...renderStarts(1, 1),
+    Story.when(
+      new RecordJobResult({ runId: RUN, attempt: 1, job: "render", jobAttempt: 1, result: permanent }),
+    ),
+    Story.then(
+      ep,
+      new JobFinished({ attempt: 1, job: "render", jobAttempt: 1, result: permanent }),
+      new EpisodeFailed({ attempt: 1, stage: "render", reason: "render: codec error" }),
+    ),
+    Story.saga(ProduceEpisode, key(1), {
+      _tag: "Rejected",
+      rejection: new StageFailure({ reason: "render: codec error", transient: false }),
+    }),
+  );
+});
+
+it.effect("最大試行回数に達したら、一時的失敗でも Episode を失敗にする", () =>
+  makeStory().story(
+    ...upToRender(1),
+    ...renderStarts(1, 1),
+    Story.when(
+      new RecordJobResult({ runId: RUN, attempt: 1, job: "render", jobAttempt: 1, result: transientFailure }),
+    ),
+    Story.then(
+      ep,
+      new JobFinished({ attempt: 1, job: "render", jobAttempt: 1, result: transientFailure }),
+      new EpisodeFailed({ attempt: 1, stage: "render", reason: "render: container lost" }),
+    ),
+    Story.saga(ProduceEpisode, key(1), {
+      _tag: "Rejected",
+      rejection: new StageFailure({ reason: "render: container lost", transient: false }),
+    }),
+  ),
+);
+```
+
+- [ ] **Step 2: テストを実行**
+
+Run: `pnpm --filter @vf/domain test -- Jobs`
+Expected: PASS（4件）
+
+- [ ] **Step 3: コミット**
+
+```bash
+git add packages/core/domain/test/Jobs.story.test.ts
+git commit -m "test(domain): レンダリングジョブの再試行・期限・古い結果・恒久的失敗を Story で固定"
+```
+
+---
+
+### Task 16: 失敗と再開の Story
+
+**Files:**
+- Test: `packages/core/domain/test/Failure.story.test.ts`
+
+- [ ] **Step 1: テストを書く**
+
+`packages/core/domain/test/Failure.story.test.ts`:
+```ts
+import { Story } from "@alchemy.run/domain/Story";
+import { it } from "@effect/vitest";
+import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
+import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
+import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
+import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
+import { EpisodeRetried, RetryEpisode } from "../src/Episode/RetryEpisode.command.ts";
+import { JobFinished } from "../src/Episode/SharedEvents.ts";
+import { Newsroom } from "../src/Production/Newsroom.external.ts";
+import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
+import { Studio } from "../src/Production/Studio.external.ts";
+import { ART, ep, key, makeStory, PACK, RUN, settings, WINDOW } from "./fixtures.ts";
+import {
+  collectAndSelect,
+  packageAndPublish,
+  renderStarts,
+  renderSucceeds,
+  requestEpisode,
+} from "./steps.ts";
+
+it.effect("一時的な失敗は同じステップの中でリトライする", () =>
+  makeStory().story(
+    ...requestEpisode(settings({ gate: false })),
+    Story.call(Newsroom.collect, { runId: RUN }),
+    Story.fail(Newsroom.collect, new StageFailure({ reason: "rate limited", transient: true })),
+    Story.call(Newsroom.collect, { runId: RUN }),
+    Story.succeed(Newsroom.collect, { artifacts: ART.collect }),
+    Story.then(ep, new StageCompleted({ attempt: 1, stage: "collect", artifacts: ART.collect })),
+    Story.call(Newsroom.select, { runId: RUN }),
+    Story.fail(Newsroom.select, new StageFailure({ reason: "no topics", transient: false })),
+    Story.then(ep, new EpisodeFailed({ attempt: 1, stage: "select", reason: "no topics" })),
+    Story.saga(ProduceEpisode, key(1), {
+      _tag: "Rejected",
+      rejection: new StageFailure({ reason: "no topics", transient: false }),
+    }),
+  ),
+);
+
+it.effect("RetryEpisode は失敗したステージから再開し、それ以前の成果物を再利用する", () => {
+  const s = settings({ gate: false, maxAttempts: 1 });
+  const permanent = { _tag: "Failed" as const, reason: "codec error", transient: false };
+  const reused = [
+    { stage: "collect" as const, artifacts: ART.collect },
+    { stage: "select" as const, artifacts: ART.select },
+    { stage: "script" as const, artifacts: ART.script(1) },
+    { stage: "voice" as const, artifacts: ART.voice },
+    { stage: "resolveVisuals" as const, artifacts: ART.resolveVisuals },
+  ];
+  return makeStory().story(
+    ...requestEpisode(s),
+    ...collectAndSelect(),
+    Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
+    Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
+    Story.then(ep, new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) })),
+    Story.call(Studio.narrate, { runId: RUN }),
+    Story.succeed(Studio.narrate, { artifacts: ART.voice }),
+    Story.then(ep, new StageCompleted({ attempt: 1, stage: "voice", artifacts: ART.voice })),
+    Story.call(Studio.resolveVisuals, { runId: RUN }),
+    Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
+    Story.then(
+      ep,
+      new StageCompleted({ attempt: 1, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
+    ),
+    ...renderStarts(1, 1),
+    Story.when(
+      new RecordJobResult({ runId: RUN, attempt: 1, job: "render", jobAttempt: 1, result: permanent }),
+    ),
+    Story.then(
+      ep,
+      new JobFinished({ attempt: 1, job: "render", jobAttempt: 1, result: permanent }),
+      new EpisodeFailed({ attempt: 1, stage: "render", reason: "render: codec error" }),
+    ),
+    Story.saga(ProduceEpisode, key(1), {
+      _tag: "Rejected",
+      rejection: new StageFailure({ reason: "render: codec error", transient: false }),
+    }),
+    // 再開: attempt 2 は render から。collect〜resolveVisuals は呼ばれない。
+    Story.when(new RetryEpisode({ runId: RUN, fromStage: null })),
+    Story.then(
+      ep,
+      new EpisodeRetried({
+        attempt: 2,
+        packId: PACK,
+        window: WINDOW,
+        settings: s,
+        revision: 1,
+        resumeFrom: "render",
+        completed: reused,
+      }),
+    ),
+    ...renderSucceeds(2, 1),
+    ...packageAndPublish(2),
+  );
+});
+
+it.effect("fromStage を指定すると、そのステージからやり直す", () => {
+  const s = settings({ gate: false });
+  return makeStory().story(
+    ...requestEpisode(s),
+    Story.call(Newsroom.collect, { runId: RUN }),
+    Story.succeed(Newsroom.collect, { artifacts: ART.collect }),
+    Story.then(ep, new StageCompleted({ attempt: 1, stage: "collect", artifacts: ART.collect })),
+    Story.call(Newsroom.select, { runId: RUN }),
+    Story.fail(Newsroom.select, new StageFailure({ reason: "bad", transient: false })),
+    Story.then(ep, new EpisodeFailed({ attempt: 1, stage: "select", reason: "bad" })),
+    Story.saga(ProduceEpisode, key(1), {
+      _tag: "Rejected",
+      rejection: new StageFailure({ reason: "bad", transient: false }),
+    }),
+    Story.when(new RetryEpisode({ runId: RUN, fromStage: "collect" })),
+    Story.then(
+      ep,
+      new EpisodeRetried({
+        attempt: 2,
+        packId: PACK,
+        window: WINDOW,
+        settings: s,
+        revision: 1,
+        resumeFrom: "collect",
+        completed: [],
+      }),
+    ),
+    ...collectAndSelect(2),
+    Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
+    Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
+    Story.then(ep, new StageCompleted({ attempt: 2, stage: "script", artifacts: ART.script(1) })),
+    Story.call(Studio.narrate, { runId: RUN }),
+    Story.succeed(Studio.narrate, { artifacts: ART.voice }),
+    Story.then(ep, new StageCompleted({ attempt: 2, stage: "voice", artifacts: ART.voice })),
+    Story.call(Studio.resolveVisuals, { runId: RUN }),
+    Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
+    Story.then(
+      ep,
+      new StageCompleted({ attempt: 2, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
+    ),
+    ...renderSucceeds(2, 1),
+    ...packageAndPublish(2),
+  );
+});
+```
+
+- [ ] **Step 2: テストを実行**
+
+Run: `pnpm --filter @vf/domain test -- Failure`
+Expected: PASS（3件）
+
+- [ ] **Step 3: コミット**
+
+```bash
+git add packages/core/domain/test/Failure.story.test.ts
+git commit -m "test(domain): ステージの失敗・リトライ・RetryEpisode による再開を Story で固定"
+```
+
+---
+
+### Task 17: PublishGate と拒否の Story
+
+**Files:**
+- Test: `packages/core/domain/test/Publish.story.test.ts`, `packages/core/domain/test/Rejections.story.test.ts`
+
+- [ ] **Step 1: テストを書く**
+
+`packages/core/domain/test/Publish.story.test.ts`:
+```ts
+import { Story } from "@alchemy.run/domain/Story";
+import { it } from "@effect/vitest";
+import {
+  ApprovePublish,
+  NotAwaitingPublish,
+  PublishApproved,
+} from "../src/Episode/ApprovePublish.command.ts";
+import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
+import { PublishApprovalRequested } from "../src/Episode/SubmitForPublish.command.ts";
+import { Newsroom } from "../src/Production/Newsroom.external.ts";
+import { Studio } from "../src/Production/Studio.external.ts";
+import { ART, ep, makeStory, RUN, settings } from "./fixtures.ts";
+import { collectAndSelect, publish, renderSucceeds, requestEpisode } from "./steps.ts";
+
+it.effect("PublishGate が有効なら、承認されるまで公開しない", () =>
+  makeStory().story(
+    ...requestEpisode(settings({ gate: false, publishGate: true })),
+    ...collectAndSelect(),
+    Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
+    Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
+    Story.then(ep, new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) })),
+    // 公開待ちになる前の承認は拒否される
+    Story.when(new ApprovePublish({ runId: RUN, by: "op" })),
+    Story.rejected(new NotAwaitingPublish()),
+    Story.call(Studio.narrate, { runId: RUN }),
+    Story.succeed(Studio.narrate, { artifacts: ART.voice }),
+    Story.then(ep, new StageCompleted({ attempt: 1, stage: "voice", artifacts: ART.voice })),
+    Story.call(Studio.resolveVisuals, { runId: RUN }),
+    Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
+    Story.then(
+      ep,
+      new StageCompleted({ attempt: 1, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
+    ),
+    ...renderSucceeds(1, 1),
+    Story.call(Studio.package, { runId: RUN }),
+    Story.succeed(Studio.package, { artifacts: ART.package }),
+    Story.then(
+      ep,
+      new StageCompleted({ attempt: 1, stage: "package", artifacts: ART.package }),
+      new PublishApprovalRequested({ attempt: 1 }),
+    ),
+    Story.when(new ApprovePublish({ runId: RUN, by: "op" })),
+    Story.then(ep, new PublishApproved({ attempt: 1, by: "op" })),
+    ...publish(1),
+  ),
+);
+```
+
+`packages/core/domain/test/Rejections.story.test.ts`（イベントを起こさない拒否だけを `given` で検証する。`given` は Policy を起動しない）:
+```ts
+import { Story } from "@alchemy.run/domain/Story";
+import { it } from "@effect/vitest";
+import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
+import { NotAwaitingReview } from "../src/Episode/NotAwaitingReview.rejection.ts";
+import { EpisodePublished } from "../src/Episode/RecordPublished.command.ts";
+import {
+  AlreadyTerminal,
+  NotRequested,
+  RejectEpisode,
+} from "../src/Episode/RejectEpisode.command.ts";
+import {
+  AlreadyRequested,
+  EpisodeRequested,
+  RequestEpisode,
+} from "../src/Episode/RequestEpisode.command.ts";
+import { NotFailed, RetryEpisode } from "../src/Episode/RetryEpisode.command.ts";
+import { ep, makeStory, PACK, RUN, settings, WINDOW } from "./fixtures.ts";
+
+const requested = new EpisodeRequested({
+  packId: PACK,
+  window: WINDOW,
+  settings: settings(),
+  trigger: "cron",
+});
+
+it.effect("同じ runId の RequestEpisode は1度しか受け付けない", () =>
+  makeStory().story(
+    Story.given(ep, requested),
+    Story.when(
+      new RequestEpisode({ runId: RUN, packId: PACK, window: WINDOW, settings: settings(), trigger: "manual" }),
+    ),
+    Story.rejected(new AlreadyRequested()),
+  ),
+);
+
+it.effect("レビュー待ちでなければ承認できない", () =>
+  makeStory().story(
+    Story.given(ep, requested),
+    Story.when(new ApproveScript({ runId: RUN, revision: 1, by: "op" })),
+    Story.rejected(new NotAwaitingReview()),
+  ),
+);
+
+it.effect("未開始の Episode は却下できない", () =>
+  makeStory().story(
+    Story.when(new RejectEpisode({ runId: RUN, reason: "x", by: "op" })),
+    Story.rejected(new NotRequested()),
+  ),
+);
+
+it.effect("公開済みの Episode は却下できない", () =>
+  makeStory().story(
+    Story.given(ep, requested, new EpisodePublished({ attempt: 1, videoIds: ["yt"] })),
+    Story.when(new RejectEpisode({ runId: RUN, reason: "x", by: "op" })),
+    Story.rejected(new AlreadyTerminal()),
+  ),
+);
+
+it.effect("失敗していない Episode は再開できない", () =>
+  makeStory().story(
+    Story.given(ep, requested),
+    Story.when(new RetryEpisode({ runId: RUN, fromStage: null })),
+    Story.rejected(new NotFailed()),
+  ),
+);
+```
+
+- [ ] **Step 2: テストを実行**
+
+Run: `pnpm --filter @vf/domain test -- Publish Rejections`
+Expected: PASS（6件）
+
+- [ ] **Step 3: コミット**
+
+```bash
+git add packages/core/domain/test/Publish.story.test.ts packages/core/domain/test/Rejections.story.test.ts
+git commit -m "test(domain): PublishGate と各コマンドの拒否を Story で固定"
+```
+
+---
+
+### Task 18: Verify（集約の規則、時間制限あり）
+
+**Files:**
+- Test: `packages/core/domain/test/Episode.verify.test.ts`
+
+- [ ] **Step 1: テストを書く**
+
+`packages/core/domain/test/Episode.verify.test.ts`:
+```ts
+import * as Verify from "@alchemy.run/domain/Verify";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import { Episode } from "../src/Episode/Episode.aggregate.ts";
+
+it.effect(
+  "Episode は §6.3 の規則を守る",
+  () => Verify.aggregate(Episode).pipe(Effect.provide(NodeServices.layer)),
+  120_000,
+);
+```
+
+- [ ] **Step 2: テストを実行**
+
+Run: `pnpm --filter @vf/domain test -- verify`
+Expected: PASS。規則が破れる場合、Verify は破る最短のコマンド列を表示する。その列を読み、`decide` の該当分岐を直す（規則を弱めて通すのは禁止）。
+
+**時間制限:** このタスクに30分以上かかる場合、または規則が `proved` にならず `checked` に留まる場合でも、テストが PASS していれば次に進んでよい。`proved` に上げる作業はこのサブプロジェクトの範囲外とする。
+
+- [ ] **Step 3: コミット**
+
+```bash
+git add packages/core/domain/test/Episode.verify.test.ts
+git commit -m "test(domain): Episode の invariants と transitions を Verify で検証"
 ```
 
 ---
