@@ -328,7 +328,7 @@ Policy は集約の状態を読めないため、イベントに必要な値（a
 
 運用 API の操作者（`by`）は、当面クライアントが送る値を使う（Access の JWT のメールアドレスで上書きするのはサブプロジェクト2）。
 
-`RequestEpisode` は運用 API（HTTP）に公開しない。クライアントが settings を送れると、レビューのゲートを外せてしまうため。運用者の手動起動は Worker のルート `POST /api/episodes/start`（Access の背後）で受け付ける。受け取るのは `packId` と任意の `tradingDate`（パックのタイムゾーンの暦日）だけで、Worker がパックのレジストリから window（指定した取引日、省略時は直近のセッション終了から `lookbackHours` 遡る）と settings を導き、`trigger: "manual"` で in-process に `RequestEpisode` を送る。未知のパックは 404、取引日の誤り（対象外の曜日、まだ終了していないセッション）は 422、作成済み（`AlreadyRequested`）は 409 を返す。
+`RequestEpisode` は運用 API（HTTP）に公開しない。クライアントが settings を送れると、レビューのゲートを外せてしまうため。運用者の手動起動は Worker のルート `POST /api/episodes/start`（Access の背後）で受け付ける。受け取るのは `packId` と任意の `tradingDate`（パックのタイムゾーンの暦日）だけで、Worker がパックのレジストリから window（指定した取引日、省略時は直近のセッション終了から `lookbackHours` 遡る）と settings を導き、`trigger: "manual"` で in-process に `RequestEpisode` を送る。未知のパックは 404、取引日の誤り（対象外の曜日、まだ終了していないセッション、7日より前のセッション）は 422、作成済み（`AlreadyRequested`）は 409 を返す。
 
 ### 6.3 不変条件（`Verify.aggregate` で検証）
 

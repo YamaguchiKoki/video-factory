@@ -137,9 +137,10 @@ apps/pipeline/                       @vf/pipeline
   src/manualStart.ts                 手動起動の入力（パックから window と settings を導く）
   src/OperatorHttp.ts                /api の HTTP API（domain の Api の一部 + 手動起動）
   src/JobCallback.ts                 /jobs/callback の処理
+  src/route.ts                       リクエストの行き先の判断
   src/PipelineWorker.ts              Worker
   test/AccessAuth.test.ts / cron.test.ts / manualStart.test.ts / JobSecret.test.ts
-  test/StubStages.test.ts / OperatorHttp.test.ts / JobCallback.test.ts
+  test/StubStages.test.ts / OperatorHttp.test.ts / JobCallback.test.ts / route.test.ts
 ```
 
 ---
@@ -3630,7 +3631,8 @@ describe("windowBefore", () => {
 `apps/pipeline/test/cron.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
-import { plannedRequests } from "../src/cron.ts";
+import * as Effect from "effect/Effect";
+import { plannedRequests, requestEach } from "../src/cron.ts";
 
 describe("plannedRequests", () => {
   it("開始すべきパックについて RequestEpisode の入力を作る", () => {
@@ -3652,6 +3654,23 @@ describe("plannedRequests", () => {
   it("開始時刻でなければ空", () => {
     expect(plannedRequests(new Date("2026-12-24T20:00:00Z"))).toEqual([]);
   });
+});
+
+describe("requestEach", () => {
+  it.effect("1つのパックが失敗しても、残りのパックを起動する", () =>
+    Effect.gen(function* () {
+      const sent: Array<string> = [];
+      const inputs = ["a", "b", "c"].map((id) => ({ runId: id }));
+      yield* requestEach(inputs, (input) =>
+        input.runId === "a"
+          ? Effect.fail("boom")
+          : input.runId === "b"
+            ? Effect.die("defect")
+            : Effect.sync(() => void sent.push(input.runId)),
+      );
+      expect(sent).toEqual(["c"]);
+    }),
+  );
 });
 ```
 
@@ -3729,6 +3748,16 @@ describe("manualRequest", () => {
       }),
     ).toEqual({ _tag: "InvalidTradingDate", reason: "session has not closed yet" });
   });
+
+  it("7日より前の取引日は InvalidTradingDate", () => {
+    expect(manualRequest(AFTER_CLOSE, { packId: "fx-daily", tradingDate: "2026-12-16" })).toEqual({
+      _tag: "InvalidTradingDate",
+      reason: "session is too old",
+    });
+    expect(
+      manualRequest(AFTER_CLOSE, { packId: "fx-daily", tradingDate: "2026-12-18" }),
+    ).toMatchObject({ _tag: "Request", input: { runId: "fx-daily:2026-12-18" } });
+  });
 });
 ```
 
@@ -3770,15 +3799,18 @@ describe("JobTokenSecret", () => {
 `apps/pipeline/test/AccessAuth.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
-import { makeAccessVerifier } from "../src/AccessAuth.ts";
+import { AccessConfig, makeAccessVerifier } from "../src/AccessAuth.ts";
 
 const ISSUER = "https://example.cloudflareaccess.com";
 const AUD = "test-aud";
 
 const setup = async () => {
   const { publicKey, privateKey } = await generateKeyPair("RS256");
+  const hmac = new TextEncoder().encode("hmac-secret-0123456789abcdefghijklmnop");
   const jwk = { ...(await exportJWK(publicKey)), kid: "k1", alg: "RS256" };
   const verify = makeAccessVerifier({
     issuer: ISSUER,
@@ -3795,7 +3827,20 @@ const setup = async () => {
       .setAudience(audience)
       .setExpirationTime("5m")
       .sign(privateKey);
-  return { verify, sign };
+  // 鍵セットに HS256 の鍵が紛れても、RS256 以外の署名は受け付けない。
+  const signHs256 = (claims: Record<string, unknown>) =>
+    new SignJWT(claims)
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(ISSUER)
+      .setAudience(AUD)
+      .setExpirationTime("5m")
+      .sign(hmac);
+  const verifyAnyKey = makeAccessVerifier({
+    issuer: ISSUER,
+    audience: AUD,
+    keys: async () => hmac,
+  });
+  return { verify, sign, signHs256, verifyAnyKey };
 };
 
 const rejected = (effect: Effect.Effect<string, { readonly _tag: string }>) =>
@@ -3845,6 +3890,55 @@ describe("makeAccessVerifier", () => {
     Effect.gen(function* () {
       const { verify } = yield* Effect.promise(setup);
       expect(yield* rejected(verify("garbage"))).toBe("Unauthorized");
+    }),
+  );
+
+  it.effect("サービストークン（email が無い）は common_name を操作者にする", () =>
+    Effect.gen(function* () {
+      const { verify, sign } = yield* Effect.promise(setup);
+      const token = yield* Effect.promise(() => sign({ common_name: "abc.access" }));
+      expect(yield* verify(token)).toBe("abc.access");
+    }),
+  );
+
+  it.effect("RS256 以外の署名は拒否する", () =>
+    Effect.gen(function* () {
+      const { verifyAnyKey, signHs256 } = yield* Effect.promise(setup);
+      const token = yield* Effect.promise(() => signHs256({ email: "op@example.com" }));
+      expect(yield* rejected(verifyAnyKey(token))).toBe("Unauthorized");
+    }),
+  );
+});
+
+const readAccessConfig = (env: Record<string, string>) =>
+  AccessConfig.parse(ConfigProvider.fromUnknown(env));
+
+describe("AccessConfig", () => {
+  it.effect("https の issuer と空でない AUD を読む", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* readAccessConfig({
+          ACCESS_ISSUER: "https://team.cloudflareaccess.com",
+          ACCESS_AUD: "aud",
+        }),
+      ).toEqual({ issuer: "https://team.cloudflareaccess.com", audience: "aud" });
+    }),
+  );
+
+  it.effect("issuer の誤りと空の AUD は設定エラー", () =>
+    Effect.gen(function* () {
+      const envs: Array<Record<string, string>> = [
+        { ACCESS_ISSUER: "http://team.cloudflareaccess.com", ACCESS_AUD: "aud" },
+        { ACCESS_ISSUER: "https://team.cloudflareaccess.com/", ACCESS_AUD: "aud" },
+        { ACCESS_ISSUER: "https://team.cloudflareaccess.com/x", ACCESS_AUD: "aud" },
+        { ACCESS_ISSUER: "team.cloudflareaccess.com", ACCESS_AUD: "aud" },
+        { ACCESS_ISSUER: "", ACCESS_AUD: "aud" },
+        { ACCESS_ISSUER: "https://team.cloudflareaccess.com", ACCESS_AUD: "" },
+        { ACCESS_ISSUER: "https://team.cloudflareaccess.com" },
+      ];
+      for (const env of envs) {
+        expect(Exit.isFailure(yield* Effect.exit(readAccessConfig(env)))).toBe(true);
+      }
     }),
   );
 });
@@ -3966,6 +4060,7 @@ export const findPack = (packId: string): GenrePack | undefined =>
 `apps/pipeline/src/cron.ts`:
 ```ts
 import type { RequestEpisode } from "@vf/domain/Episode/RequestEpisode.command";
+import * as Effect from "effect/Effect";
 import { planEpisodeStart } from "@vf/domain/Schedule/planEpisodeStart";
 import { packs } from "./packs.ts";
 
@@ -3987,6 +4082,24 @@ export const plannedRequests = (now: Date): ReadonlyArray<RequestInput> =>
           },
         ];
   });
+
+/**
+ * 入力ごとに `send` を実行する。1つの失敗（defect を含む）はログに出して、残りを続ける。
+ */
+export const requestEach = <I extends { readonly runId: string }, E, R>(
+  inputs: ReadonlyArray<I>,
+  send: (input: I) => Effect.Effect<unknown, E, R>,
+): Effect.Effect<void, never, R> =>
+  Effect.forEach(
+    inputs,
+    (input) =>
+      send(input).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logError(`cron failed to request ${input.runId}`, cause),
+        ),
+      ),
+    { discard: true },
+  );
 ```
 
 `apps/pipeline/src/manualStart.ts`:
@@ -4012,8 +4125,16 @@ export type ManualStartResult =
   | { readonly _tag: "UnknownPack"; readonly packId: string }
   | {
       readonly _tag: "InvalidTradingDate";
-      readonly reason: "not a session day" | "session has not closed yet" | "no recent session";
+      readonly reason:
+        | "not a session day"
+        | "session has not closed yet"
+        | "session is too old"
+        | "no recent session";
     };
+
+/** 手動で起動できる、いちばん古いセッション終了（いまからの日数）。 */
+export const MAX_AGE_DAYS = 7;
+const DAY = 24 * 60 * 60 * 1000;
 
 /**
  * 手動起動の RequestEpisode 入力を作る。window はパックのスケジュールから導き、
@@ -4034,6 +4155,9 @@ export const manualRequest = (now: Date, start: ManualStart): ManualStartResult 
     if (close === null) return { _tag: "InvalidTradingDate", reason: "not a session day" };
     if (close.getTime() > now.getTime()) {
       return { _tag: "InvalidTradingDate", reason: "session has not closed yet" };
+    }
+    if (now.getTime() - close.getTime() > MAX_AGE_DAYS * DAY) {
+      return { _tag: "InvalidTradingDate", reason: "session is too old" };
     }
     tradingDate = start.tradingDate;
     closeAt = close;
@@ -4097,6 +4221,8 @@ export const JobSecretLive = Layer.effect(
 
 `apps/pipeline/src/AccessAuth.ts`:
 ```ts
+import * as Config from "effect/Config";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
@@ -4112,19 +4238,62 @@ export interface AccessVerifierOptions {
   readonly keys?: JWTVerifyGetKey;
 }
 
-/** Cloudflare Access の JWT（`Cf-Access-Jwt-Assertion`）を検証し、操作者のメールアドレスを返す。 */
+const configError = (message: string) =>
+  new Config.ConfigError(new ConfigProvider.SourceError({ message }));
+
+/** `https://<team>.cloudflareaccess.com` の形（パスも末尾のスラッシュも無い）でなければ誤り。 */
+const checkIssuer = (issuer: string) => {
+  const ok =
+    URL.canParse(issuer) &&
+    (() => {
+      const url = new URL(issuer);
+      return url.protocol === "https:" && url.pathname === "/" && !url.search && !url.hash;
+    })();
+  return ok && !issuer.endsWith("/")
+    ? Effect.succeed(issuer)
+    : Effect.fail(
+        configError(
+          "ACCESS_ISSUER must be https://<team>.cloudflareaccess.com (no path or trailing slash)",
+        ),
+      );
+};
+
+/** Access の設定。Worker の初期化で読むので、誤りは配備の時点で失敗する。 */
+export const AccessConfig = Config.all({
+  issuer: Config.String("ACCESS_ISSUER").pipe(Config.mapEffect(checkIssuer)),
+  audience: Config.String("ACCESS_AUD").pipe(
+    Config.mapEffect((audience) =>
+      audience.trim() === ""
+        ? Effect.fail(configError("ACCESS_AUD must not be empty"))
+        : Effect.succeed(audience),
+    ),
+  ),
+});
+
+/**
+ * Cloudflare Access の JWT（`Cf-Access-Jwt-Assertion`）を検証し、操作者を返す。
+ * 人はメールアドレス、サービストークン（email が無い）は `common_name`（クライアント ID）。
+ * 署名は RS256 だけを受け付ける。
+ */
 export const makeAccessVerifier = (options: AccessVerifierOptions) => {
   const keys =
     options.keys ?? createRemoteJWKSet(new URL(`${options.issuer}/cdn-cgi/access/certs`));
   return (token: string): Effect.Effect<string, Unauthorized> =>
     Effect.tryPromise({
-      try: () => jwtVerify(token, keys, { issuer: options.issuer, audience: options.audience }),
+      try: () =>
+        jwtVerify(token, keys, {
+          issuer: options.issuer,
+          audience: options.audience,
+          algorithms: ["RS256"],
+        }),
       catch: () => new Unauthorized(),
     }).pipe(
       Effect.flatMap(({ payload }) =>
-        typeof payload.email === "string"
+        typeof payload.email === "string" && payload.email !== ""
           ? Effect.succeed(payload.email)
-          : Effect.fail(new Unauthorized()),
+          : typeof payload.common_name === "string" && payload.common_name !== ""
+            ? Effect.succeed(payload.common_name)
+            : Effect.fail(new Unauthorized()),
       ),
     );
 };
@@ -4206,6 +4375,8 @@ export const StubStudio = Studio.toLayer(
       narrate: ({ runId }) => put(runId, "voice.narration"),
       resolveVisuals: ({ runId }) => put(runId, "visuals.resolved"),
       // 本物のコンテナの代わりに、コールバックに使うトークンをログに出す（dev の E2E で手動で叩く）。
+      // dev 専用: トークンは結果を記録できる資格情報なので、本物のコンテナに置き換えるとき
+      // （サブプロジェクト4）にこのログは必ず消す。
       startRender: ({ runId, attempt, job, jobAttempt }) =>
         signJobToken(Redacted.value(secret), {
           runId,
@@ -4246,7 +4417,7 @@ export const StubStages = Layer.mergeAll(StubNewsroom, StubStudio, StubChannel);
 - [ ] **Step 5: テストが通ることを確認**
 
 Run: `pnpm --filter @vf/domain test && pnpm --filter @vf/pipeline test && pnpm --filter @vf/pipeline typecheck`
-Expected: PASS（pipeline は cron 2件、manualStart 7件、JobSecret 3件、AccessAuth 5件、StubStages 2件）
+Expected: PASS（pipeline は cron 3件、manualStart 8件、JobSecret 3件、AccessAuth 9件、StubStages 2件）
 
 - [ ] **Step 6: コミット**
 
@@ -4260,16 +4431,16 @@ git commit -m "feat(pipeline): パックのレジストリ、cron と手動起�
 ### Task 12: Worker とスタック定義
 
 **Files:**
-- Create: `apps/pipeline/src/OperatorHttp.ts`, `src/JobCallback.ts`, `src/PipelineWorker.ts`, `alchemy.run.ts`, `tsconfig.stack.json`
+- Create: `apps/pipeline/src/OperatorHttp.ts`, `src/JobCallback.ts`, `src/route.ts`, `src/PipelineWorker.ts`, `alchemy.run.ts`, `tsconfig.stack.json`
 - Modify: `package.json`, `.node-version`
-- Test: `apps/pipeline/test/OperatorHttp.test.ts`, `apps/pipeline/test/JobCallback.test.ts`
+- Test: `apps/pipeline/test/OperatorHttp.test.ts`, `apps/pipeline/test/JobCallback.test.ts`, `apps/pipeline/test/route.test.ts`
 
 この Task は alchemy の Worker API に強く依存する。`packages/domain/skills/alchemy-domain/references/hosting.md` の `BankWorker` と「Plain HTTP and OpenAPI」の節、`website/src/content/docs/cloudflare/messaging/cron.mdx` を開いたうえで書くこと。
 
 要点:
 - 運用 API は `/api` 以下。domain の `OperatorApi` を `toHttpApi` で公開する（`RequestEpisode` は `expose` に入れない）。手動起動は独自のエンドポイント `POST /api/episodes/start` にし、in-process のクライアントで `RequestEpisode` を送る。`OperatorApi` 自体には `RequestEpisode` を残す（cron と手動起動が in-process で使う）。
-- HTTP の面（`OperatorHttp.ts`）とコールバックの処理（`JobCallback.ts`）は Cloudflare に依存しないファイルに分け、単体テストする。
-- Worker の fetch は Worker のサービスしか要求できない。in-process のクライアントと運用 API の handlers はリクエストごとに `Model.Internals` を要求するので、初期化で `Effect.context<Model.Internals>()` を捕まえて、fetch の中で `Effect.provideContext` する。
+- HTTP の面（`OperatorHttp.ts`）、コールバックの処理（`JobCallback.ts`）、ルーティングの判断（`route.ts`）は Cloudflare に依存しないファイルに分け、単体テストする。コールバックはトークンを検証してから結果を読む。
+- Worker の fetch は Worker のサービスしか要求できない。in-process のクライアントと運用 API の handlers はリクエストごとに `Model.Internals` を要求するので、初期化で `Context.make(Model.Internals, yield* Model.Internals)` を作り、fetch の中で `Effect.provideContext` する。`Effect.context()` で初期化の context 全体を捕まえてはいけない（初期化の Scope、MemoMap、ConfigProvider、Logger がリクエストに持ち込まれる）。
 - `HttpRouter.toHttpEffect` は `Effect<HttpEffect>` を返すので、初期化で1度だけ `yield*` する。
 
 - [ ] **Step 1: 失敗するテストを書く**
@@ -4391,9 +4562,9 @@ describe("handleJobCallback", () => {
     }),
   );
 
-  it.effect("本文の形が違えば 400", () =>
+  it.effect("トークンが無い本文は 400", () =>
     Effect.gen(function* () {
-      expect((yield* call({ token: "x" })).status).toBe(400);
+      expect((yield* call({ result: RESULT })).status).toBe(400);
       expect((yield* call("not json object")).status).toBe(400);
     }),
   );
@@ -4408,6 +4579,54 @@ describe("handleJobCallback", () => {
       expect(status).toBe(500);
     }),
   );
+
+  it.effect("トークンを先に検証する: 不正なトークンなら、結果の形が違っても 401", () =>
+    Effect.gen(function* () {
+      expect((yield* call({ token: "garbage", result: { _tag: "Nope" } })).status).toBe(401);
+      expect((yield* call({ token: "garbage" })).status).toBe(401);
+    }),
+  );
+
+  it.effect("正しいトークンでも結果の形が違えば 400 で、記録しない", () =>
+    Effect.gen(function* () {
+      const token = yield* tokenFor();
+      const { status, recorded } = yield* call({ token, result: { _tag: "Nope" } });
+      expect(status).toBe(400);
+      expect(recorded).toEqual([]);
+    }),
+  );
+});
+```
+
+`apps/pipeline/test/route.test.ts`:
+```ts
+import { describe, expect, it } from "@effect/vitest";
+import { route } from "../src/route.ts";
+
+describe("route", () => {
+  it("/api とその下は運用 API", () => {
+    expect(route("/api", "GET")).toEqual({ _tag: "Api" });
+    expect(route("/api/x", "POST")).toEqual({ _tag: "Api" });
+    expect(route("https://w.example.com/api/openapi.json?x=1", "GET")).toEqual({ _tag: "Api" });
+  });
+
+  it("大文字や二重スラッシュ、似た接頭辞は運用 API にしない", () => {
+    expect(route("/API", "GET")).toEqual({ _tag: "NotFound" });
+    expect(route("//api/x", "GET")).toEqual({ _tag: "NotFound" });
+    expect(route("https://w.example.com//api/x", "GET")).toEqual({ _tag: "NotFound" });
+    expect(route("/apix", "GET")).toEqual({ _tag: "NotFound" });
+  });
+
+  it("/jobs/callback は POST だけ受け付け、ほかは Allow: POST で 405", () => {
+    expect(route("/jobs/callback", "POST")).toEqual({ _tag: "JobCallback" });
+    expect(route("/jobs/callback", "GET")).toEqual({ _tag: "MethodNotAllowed", allow: "POST" });
+    expect(route("/jobs/callback/", "POST")).toEqual({ _tag: "NotFound" });
+  });
+
+  it("それ以外は 404", () => {
+    expect(route("/", "GET")).toEqual({ _tag: "NotFound" });
+    expect(route("/jobs", "POST")).toEqual({ _tag: "NotFound" });
+  });
 });
 ```
 
@@ -4533,6 +4752,8 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
+/** 先にトークンだけを読む（認証の前に、結果の形を調べない）。 */
+const CallbackToken = Schema.Struct({ token: Schema.String });
 export const CallbackBody = Schema.Struct({ token: Schema.String, result: JobResult });
 
 /** RecordJobResult の入力。 */
@@ -4554,20 +4775,21 @@ export interface JobCallbackOptions<R> {
 }
 
 /**
- * `POST /jobs/callback`。署名トークンで認証する（Access の外）。
- * 本文の誤りは 400、トークンの不正は 401、秘密鍵の誤り（設定の誤り）と記録の失敗は
+ * `POST /jobs/callback`。署名トークンで認証する（Access の外）。トークンを検証してから
+ * 結果を読む。本文やトークンの欄が読めなければ 400、トークンの不正は 401、秘密鍵の誤り（設定の誤り）と記録の失敗は
  * ログに出して 500 にする。
  */
 export const handleJobCallback = <R>(options: JobCallbackOptions<R>) =>
   Effect.gen(function* () {
-    const body = yield* options.body.pipe(
-      Effect.flatMap(Schema.decodeUnknownEffect(CallbackBody)),
+    const raw = yield* options.body.pipe(Effect.option);
+    if (raw._tag === "None") return HttpServerResponse.text("bad request", { status: 400 });
+    const tokenOnly = yield* Schema.decodeUnknownEffect(CallbackToken)(raw.value).pipe(
       Effect.option,
     );
-    if (body._tag === "None") return HttpServerResponse.text("bad request", { status: 400 });
+    if (tokenOnly._tag === "None") return HttpServerResponse.text("bad request", { status: 400 });
     const verified = yield* verifyJobToken(
       Redacted.value(options.secret),
-      body.value.token,
+      tokenOnly.value.token,
       options.nowSeconds,
     ).pipe(
       Effect.map((claims) => ({ _tag: "Valid" as const, claims })),
@@ -4589,6 +4811,8 @@ export const handleJobCallback = <R>(options: JobCallbackOptions<R>) =>
       return HttpServerResponse.text("internal error", { status: 500 });
     }
     const { claims } = verified;
+    const body = yield* Schema.decodeUnknownEffect(CallbackBody)(raw.value).pipe(Effect.option);
+    if (body._tag === "None") return HttpServerResponse.text("bad request", { status: 400 });
     const recorded = yield* options
       .record({
         runId: RunId.make(claims.runId),
@@ -4609,8 +4833,40 @@ export const handleJobCallback = <R>(options: JobCallbackOptions<R>) =>
   });
 ```
 
+`apps/pipeline/src/route.ts`:
+```ts
+/** Worker が受けたリクエストの行き先。 */
+export type Route =
+  | { readonly _tag: "Api" }
+  | { readonly _tag: "JobCallback" }
+  | { readonly _tag: "MethodNotAllowed"; readonly allow: "POST" }
+  | { readonly _tag: "NotFound" };
+
+/**
+ * パス部分。絶対 URL はその pathname、`/` で始まる相対の値はクエリとフラグメントの前まで
+ * （`//api/x` を `new URL` に渡すと、ホスト名 `api` と解釈されてしまうため）。
+ */
+const pathOf = (url: string): string =>
+  url.startsWith("/") ? (url.split(/[?#]/, 1)[0] ?? url) : new URL(url).pathname;
+
+/**
+ * 行き先を決める。パスは正規化しない（大文字や二重スラッシュは運用 API に入れない）。
+ * `/api` 以下は Access の JWT を検証してから配信する。
+ */
+export const route = (url: string, method: string): Route => {
+  const path = pathOf(url);
+  if (path === "/jobs/callback") {
+    return method === "POST"
+      ? { _tag: "JobCallback" }
+      : { _tag: "MethodNotAllowed", allow: "POST" };
+  }
+  if (path === "/api" || path.startsWith("/api/")) return { _tag: "Api" };
+  return { _tag: "NotFound" };
+};
+```
+
 Run: `pnpm --filter @vf/pipeline test`
-Expected: PASS（OperatorHttp 3件、JobCallback 6件を含む）
+Expected: PASS（OperatorHttp 3件、JobCallback 8件、route 4件を含む）
 
 - [ ] **Step 3: Worker を作成**
 
@@ -4618,12 +4874,12 @@ Expected: PASS（OperatorHttp 3件、JobCallback 6件を含む）
 ```ts
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as DomainCloudflare from "@alchemy.run/domain/Cloudflare";
-import type * as Model from "@alchemy.run/domain/Model";
+import * as Model from "@alchemy.run/domain/Model";
 import { LogNotifier } from "@vf/adapters/LogNotifier";
 import { JobsApi } from "@vf/domain/JobsApi.api";
 import { OperatorApi } from "@vf/domain/OperatorApi.api";
 import { VideoFactory, VideoFactoryHandlers } from "@vf/domain/VideoFactory.model";
-import * as Config from "effect/Config";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as Etag from "effect/http/Etag";
@@ -4632,12 +4888,13 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
-import { makeAccessVerifier } from "./AccessAuth.ts";
-import { plannedRequests } from "./cron.ts";
+import { AccessConfig, makeAccessVerifier } from "./AccessAuth.ts";
+import { plannedRequests, requestEach } from "./cron.ts";
 import { handleJobCallback } from "./JobCallback.ts";
 import { JobSecret, JobSecretLive } from "./JobSecret.ts";
 import { PipelineApi, PipelineApiLive } from "./OperatorHttp.ts";
 import { R2ArtifactStore } from "./R2ArtifactStore.ts";
+import { route } from "./route.ts";
 import { StubStages } from "./StubStages.ts";
 
 /**
@@ -4656,24 +4913,26 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
   { main: import.meta.url },
   Effect.gen(function* () {
     // Init で読んだ Config は、配備時に環境変数から読まれて Worker に secret として束縛される。
-    const accessIssuer = yield* Config.String("ACCESS_ISSUER");
-    const accessAudience = yield* Config.String("ACCESS_AUD");
+    // 誤った値は設定エラーにして、配備の時点で止める。
+    const access = yield* AccessConfig;
     const jobSecret = yield* JobSecret;
-    const verifyOperator = makeAccessVerifier({ issuer: accessIssuer, audience: accessAudience });
-    // fetch の中で in-process のクライアントを作るために、ホストしたモデルを捕まえておく
-    // （運用 API の handlers もリクエストごとに要求する）。
-    const hosted = yield* Effect.context<Model.Internals>();
+    const verifyOperator = makeAccessVerifier(access);
+    // in-process のクライアントと運用 API の handlers は、リクエストごとにホストしたモデルを要求する。
+    // 初期化の context 全体（Scope、MemoMap、ConfigProvider、Logger など）をリクエストに持ち込まない
+    // ように、モデルのサービスだけを取り出して渡す。
+    const hosted = Context.make(Model.Internals, yield* Model.Internals);
 
     // 30分おき: 開始すべき Episode を起動する（同じ runId は AlreadyRequested で冪等）。
     yield* Cloudflare.Workers.cron("*/30 * * * *", (controller) =>
       Effect.gen(function* () {
         const client = yield* OperatorApi.clientInProcess;
-        for (const input of plannedRequests(new Date(controller.scheduledTime))) {
-          yield* client.RequestEpisode(input).pipe(
+        // パックごとに失敗を受け止め、1つの失敗で残りのパックを飛ばさない。
+        yield* requestEach(plannedRequests(new Date(controller.scheduledTime)), (input) =>
+          client.RequestEpisode(input).pipe(
             Effect.tap(() => Effect.logInfo(`requested ${input.runId}`)),
             Effect.catchTag("AlreadyRequested", () => Effect.void),
-          );
-        }
+          ),
+        );
       }).pipe(
         Effect.scoped,
         Effect.catchCause((cause) => Effect.logError("cron failed", cause)),
@@ -4692,42 +4951,44 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
     return {
       fetch: Effect.gen(function* () {
         const request = yield* HttpServerRequest;
-        const path = new URL(request.url, "http://localhost").pathname;
-
-        // ジョブのコールバック: 署名トークンで認証する（Access の外）。
-        if (path === "/jobs/callback") {
-          if (request.method !== "POST") {
-            return HttpServerResponse.text("method not allowed", { status: 405 });
+        const target = route(request.url, request.method);
+        switch (target._tag) {
+          case "MethodNotAllowed":
+            return HttpServerResponse.text("method not allowed", {
+              status: 405,
+              headers: { allow: target.allow },
+            });
+          // ジョブのコールバック: 署名トークンで認証する（Access の外）。
+          case "JobCallback":
+            return yield* handleJobCallback({
+              secret: jobSecret,
+              body: request.json,
+              nowSeconds: Math.floor(Date.now() / 1000),
+              record: (input) =>
+                JobsApi.clientInProcess.pipe(
+                  Effect.flatMap((jobs) => jobs.RecordJobResult(input)),
+                  Effect.scoped,
+                  Effect.provideContext(hosted),
+                ),
+            });
+          // 運用 API: Cloudflare Access の JWT を検証する（Access の設定漏れに備えて Worker でも確かめる）。
+          case "Api": {
+            const token = request.headers["cf-access-jwt-assertion"];
+            if (typeof token !== "string") {
+              return HttpServerResponse.text("unauthorized", { status: 401 });
+            }
+            const operator = yield* verifyOperator(token).pipe(Effect.option);
+            if (operator._tag === "None") {
+              return HttpServerResponse.text("unauthorized", { status: 401 });
+            }
+            return yield* operatorApp.pipe(
+              Effect.provideContext(hosted),
+              Effect.annotateLogs({ operator: operator.value }),
+            );
           }
-          return yield* handleJobCallback({
-            secret: jobSecret,
-            body: request.json,
-            nowSeconds: Math.floor(Date.now() / 1000),
-            record: (input) =>
-              JobsApi.clientInProcess.pipe(
-                Effect.flatMap((jobs) => jobs.RecordJobResult(input)),
-                Effect.scoped,
-                Effect.provideContext(hosted),
-              ),
-          });
+          case "NotFound":
+            break;
         }
-
-        // 運用 API: Cloudflare Access の JWT を検証する（Access の設定漏れに備えて Worker でも確かめる）。
-        if (path === "/api" || path.startsWith("/api/")) {
-          const token = request.headers["cf-access-jwt-assertion"];
-          if (typeof token !== "string") {
-            return HttpServerResponse.text("unauthorized", { status: 401 });
-          }
-          const operator = yield* verifyOperator(token).pipe(Effect.option);
-          if (operator._tag === "None") {
-            return HttpServerResponse.text("unauthorized", { status: 401 });
-          }
-          return yield* operatorApp.pipe(
-            Effect.provideContext(hosted),
-            Effect.annotateLogs({ operator: operator.value }),
-          );
-        }
-
         return HttpServerResponse.text("Not Found", { status: 404 });
       }).pipe(Effect.scoped),
     };
@@ -4759,7 +5020,7 @@ export default Alchemy.Stack(
 );
 ```
 
-Worker の env（`ACCESS_ISSUER` / `ACCESS_AUD` / `JOB_TOKEN_SECRET`）は、Worker の初期化で `yield*` した `Config` から自動で束縛されるので、props の `env` には書かない。
+Worker の env（`ACCESS_ISSUER` / `ACCESS_AUD` / `JOB_TOKEN_SECRET`。`AccessConfig` と `JobTokenSecret` が値を検証する）は、Worker の初期化で `yield*` した `Config` から自動で束縛されるので、props の `env` には書かない。
 
 `tsconfig.stack.json` を作成:
 ```json
@@ -4787,8 +5048,9 @@ Expected: format・lint・型チェック・全テストが通る。
 Run: `ACCESS_ISSUER=https://example.cloudflareaccess.com ACCESS_AUD=dev JOB_TOKEN_SECRET=dev-secret-0123456789abcdefghijklmn pnpm dev`
 Expected: workerd 上で Worker が起動する。
 - `curl -i http://localhost:<port>/api/openapi.json` が 401 を返す（Access の JWT が無いため）。
+- `curl -i http://localhost:<port>/jobs/callback` が 405（`Allow: POST`）を返す。
 - `curl -i -X POST http://localhost:<port>/jobs/callback -d '{"token":"garbage","result":{"_tag":"Succeeded","artifacts":{}}}'` が 401 を返す（本文の形が違うと 400 になる）。
-- `JOB_TOKEN_SECRET=short` で起動すると、長さの設定エラーで失敗し、値はログに出ない。
+- `JOB_TOKEN_SECRET=short` や `ACCESS_ISSUER=http://x` で起動すると、設定エラーで失敗し、秘密鍵の値はログに出ない。
 
 - [ ] **Step 6: コミット**
 
@@ -4816,7 +5078,7 @@ git commit -m "feat(pipeline): Worker（cron・運用 API・手動起動・ジ�
 - [ ] **Step 2: Cloudflare Access を設定（ダッシュボードで手動）**
 
 1. Zero Trust → Access → Applications → Add an application → Self-hosted。
-2. ドメインに、dev の Worker の `workers.dev` ホスト名を入れ、パスを `/api/*` にする（`/jobs/callback` は Access の外に置く）。
+2. ドメインに、dev の Worker の `workers.dev` ホスト名を入れ、パスを `/api/*` にする。Access のアプリケーションは `/api/*` だけを対象にし、ホスト名全体や `/jobs/callback` を含めない（含めると、署名トークンで認証するコールバックが Access に止められる）。
 3. ポリシーで、運用者のメールアドレスだけを許可する。
 4. アプリケーションの **AUD タグ** と、チームドメイン（`https://<team>.cloudflareaccess.com`）を控える。
 
@@ -4828,17 +5090,17 @@ export ACCESS_AUD="<AUD タグ>"
 export JOB_TOKEN_SECRET="$(openssl rand -hex 32)"
 pnpm run deploy --stage dev
 ```
-Expected: 出力の `url` に Worker の URL、`crons` に `*/30 * * * *` が表示される。`JOB_TOKEN_SECRET` が32バイト未満なら配備が設定エラーで失敗する。
+Expected: 出力の `url` に Worker の URL、`crons` に `*/30 * * * *` が表示される。`JOB_TOKEN_SECRET` が32バイト未満、`ACCESS_ISSUER` が `https://<team>.cloudflareaccess.com` の形でない（パスや末尾のスラッシュがある）、または `ACCESS_AUD` が空なら、配備が設定エラーで失敗する。
 
 - [ ] **Step 4: E2E（spike 4）を実施し、runbook に記録**
 
 `docs/runbooks/dev-e2e.md` に次の手順と結果を記録する。ブラウザで Access にログインし、以降の `/api` の呼び出しには `cloudflared access curl` か、ブラウザの開発者ツールから取得した `CF_Authorization` クッキーを使う。運用 API の形は `GET /api/openapi.json` で確かめられる。コマンドは `POST /api/<Command>` に `{"input": {...}}` を送り、View は `GET /api/EpisodeStatus/<runId>` で読む。
 
-1. 手動で起動: `POST /api/episodes/start` に `{"packId":"fx-daily"}`（直近の NY クローズの回）か `{"packId":"fx-daily","tradingDate":"<YYYY-MM-DD>"}` を送る。応答の `runId`（`fx-daily:<取引日>`）を控える。window と settings はパックから決まり、本文に settings を入れても無視される。同じ回を2度送ると 409（`AlreadyStarted`）。
+1. 手動で起動: `POST /api/episodes/start` に `{"packId":"fx-daily"}`（直近の NY クローズの回）か `{"packId":"fx-daily","tradingDate":"<YYYY-MM-DD>"}` を送る。応答の `runId`（`fx-daily:<取引日>`）を控える。window と settings はパックから決まり、本文に settings を入れても無視される。同じ回を2度送ると 409（`AlreadyStarted`）。7日より前の取引日は 422。
 2. `GET /api/EpisodeStatus/<runId>` で `status` が `awaiting-review` になることを確認。
 3. `POST /api/ApproveScript` に `{"input":{"runId":"<runId>","revision":1,"by":"<メールアドレス>"}}` を送る。
 4. Worker のログ（`pnpm exec alchemy logs` またはダッシュボードの Workers Logs）から `[stub render] callback token:` の行を探してトークンを取得する。
-5. コールバック: `curl -X POST <url>/jobs/callback -d '{"token":"<token>","result":{"_tag":"Succeeded","artifacts":{"render.long":"runs/x/render/long.mp4"}}}'`。不正なトークンなら 401。
+5. コールバック: `curl -X POST <url>/jobs/callback -d '{"token":"<token>","result":{"_tag":"Succeeded","artifacts":{"render.long":"runs/x/render/long.mp4"}}}'`。不正なトークンなら、結果の形にかかわらず 401。
 6. `EpisodeStatus` が `published` になり、`videoIds` に `stub-<runId>` が入っていることを確認。
 7. R2 の `runs/<runId>/` 以下にプレースホルダの JSON が並んでいることを確認。
 8. cron: 次の NY クローズの30分後に `fx-daily:<取引日>` の Episode が自動で作られ、レビュー待ちになることを確認（翌日に確認してよい）。
