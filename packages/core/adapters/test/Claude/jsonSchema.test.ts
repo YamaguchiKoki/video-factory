@@ -12,6 +12,9 @@ const objects = (node: unknown): Array<Record<string, unknown>> => {
   return record["type"] === "object" ? [record, ...children] : children;
 };
 
+/** v に入れたスキーマを変換する関数（toThrow に渡す）。 */
+const convert = (v: Schema.Top) => () => toClaudeJsonSchema(Schema.Struct({ v }));
+
 describe("toClaudeJsonSchema", () => {
   const schema = Schema.Struct({
     n: Schema.Int,
@@ -66,6 +69,13 @@ describe("toClaudeJsonSchema", () => {
 
   it("空の共用体（not）があれば例外にする（パックの設定の誤り）", () => {
     expect(() => toClaudeJsonSchema(Schema.Struct({ never: Schema.Never }))).toThrow(/not/);
+  });
+
+  it("Record・Tuple・非有限の Number は扱えない形として例外にする", () => {
+    expect(convert(Schema.Record(Schema.String, Schema.Int))).toThrow(/not supported.*Record/);
+    expect(convert(Schema.Tuple([Schema.String, Schema.Int]))).toThrow(/not supported.*Tuple/);
+    expect(convert(Schema.Number)).toThrow(/Schema\.Finite/);
+    expect(convert(Schema.Finite)).not.toThrow();
   });
 
   it("FX パックの台本スキーマを変換できる", () => {

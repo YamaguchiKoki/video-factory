@@ -5,6 +5,10 @@ import { classifyError, toContentBlock, toParams } from "../../src/Claude/Claude
 
 const headers = new Headers();
 
+/** stream の途中の error イベントで SDK が投げる、status の無い APIError。 */
+const midStream = (type: "overloaded_error" | "api_error" | "invalid_request_error") =>
+  new Anthropic.APIError(undefined, { type: "error", error: { type } }, undefined, headers, type);
+
 describe("classifyError", () => {
   it("レート制限・サーバーエラー・接続エラー・タイムアウトは一時的", () => {
     expect(
@@ -24,14 +28,6 @@ describe("classifyError", () => {
   });
 
   it("stream の途中の error イベント（status なし）は error.type で分ける", () => {
-    const midStream = (type: "overloaded_error" | "api_error" | "invalid_request_error") =>
-      new Anthropic.APIError(
-        undefined,
-        { type: "error", error: { type } },
-        undefined,
-        headers,
-        type,
-      );
     expect(classifyError(midStream("overloaded_error")).transient).toBe(true);
     expect(classifyError(midStream("api_error")).transient).toBe(true);
     expect(classifyError(midStream("invalid_request_error")).transient).toBe(false);

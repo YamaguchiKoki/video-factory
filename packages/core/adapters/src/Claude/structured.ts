@@ -4,6 +4,11 @@ import * as Schema from "effect/Schema";
 import { ClaudeClient, type ClaudeRequest } from "./ClaudeClient.ts";
 import { toClaudeJsonSchema } from "./jsonSchema.ts";
 
+/** 検証の失敗の詳細は長くなりうるので、理由に入れるのは先頭だけにする。 */
+const DETAIL_LIMIT = 2000;
+const truncate = (text: string): string =>
+  text.length <= DETAIL_LIMIT ? text : `${text.slice(0, DETAIL_LIMIT)}…(truncated)`;
+
 export type StructuredRequest = Omit<ClaudeRequest, "schema">;
 
 /**
@@ -55,7 +60,7 @@ export const generateStructured = <S extends Schema.Codec<unknown, unknown>>(
       }
       const decoded = yield* Schema.decodeUnknownEffect(schema)(parsed).pipe(Effect.result);
       if (decoded._tag === "Success") return decoded.success;
-      last = `output did not match the schema: ${decoded.failure}`;
+      last = `output did not match the schema: ${truncate(String(decoded.failure))}`;
     }
     return yield* new WriterFailure({
       reason: `no valid output after ${attempts} attempts: ${last}`,

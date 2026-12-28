@@ -75,6 +75,19 @@ describe("generateStructured", () => {
     }),
   );
 
+  it.effect("検証の失敗の詳細は理由の中で切り詰める", () =>
+    Effect.gen(function* () {
+      // 検証の失敗の詳細には期待した値が入るので、長いリテラルで詳細を長くする
+      const Long = Schema.Struct({ value: Schema.Literal("a".repeat(5000)) });
+      const { layer } = client({ stopReason: "end_turn", text: '{"value":"b"}' });
+      const failure = yield* run(generateStructured(Long, request, { attempts: 1 }), layer).pipe(
+        Effect.flip,
+      );
+      expect(failure.reason).toContain("did not match the schema");
+      expect(failure.reason.length).toBeLessThan(2200);
+    }),
+  );
+
   it.effect("JSON が文字列に包まれていたら成功にしない（$schema ラップ事故）", () =>
     Effect.gen(function* () {
       const wrapped = JSON.stringify(JSON.stringify({ $schema: "x", value: 3 }));
