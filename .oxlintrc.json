@@ -1,0 +1,83 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "categories": {
+    "correctness": "error",
+    "suspicious": "warn"
+  },
+  "ignorePatterns": ["**/node_modules/**", ".alchemy/**"],
+  "overrides": [
+    {
+      "files": ["packages/core/domain/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": [
+                  "@alchemy.run/cloudflare",
+                  "@alchemy.run/cloudflare/**",
+                  "@vf/*",
+                  "@vf/*/**",
+                  "!@vf/domain",
+                  "!@vf/domain/**",
+                  "**/adapters/**",
+                  "**/apps/**",
+                  "**/genres/**"
+                ],
+                "message": "core/domain は @alchemy.run/domain・alchemy・effect と自身にのみ依存する"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["packages/core/adapters/**", "packages/plugins/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["@vf/pipeline", "@vf/pipeline/**", "@vf/genre-*", "@vf/genre-*/**"],
+                "message": "apps / genres に依存してはいけない"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["packages/genres/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": [
+                  "@vf/pipeline",
+                  "@vf/pipeline/**",
+                  "@vf/adapters",
+                  "@vf/adapters/**",
+                  "@alchemy.run/cloudflare",
+                  "@alchemy.run/cloudflare/**"
+                ],
+                "message": "genres は core/domain のデータ（GenrePack など）にのみ依存する"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "rules": {
+    "no-underscore-dangle": [
+      "warn",
+      {
+        "allow": ["_tag"]
+      }
+    ]
+  }
+}

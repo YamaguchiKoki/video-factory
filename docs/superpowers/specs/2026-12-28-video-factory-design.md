@@ -60,8 +60,8 @@
 ### 3.2 ステージ
 
 ```
-Cron Trigger（パックの schedule）
-  │ StartEpisode(pack, window)
+Cron Trigger（パックの schedule） / 手動起動（運用 API）
+  │ RequestEpisode(runId, packId, window, settings, trigger)
   ▼
 Episode 集約 ── EpisodeRequested ──▶ Policy が Saga を起動
   ▼
@@ -108,12 +108,13 @@ Saga はジョブからの完了 signal を `DurableDeferred` で待つ。20〜4
 
 | リソース | 用途 |
 |---|---|
-| Worker（`apps/pipeline`） | Domain のホスト、Cron、レビュー UI（Static Assets）、Layer の組み立て |
+| Worker（`apps/pipeline`） | Domain のホスト、Cron、運用 API（Cloudflare Access の背後）、ジョブのコールバック、Layer の組み立て。レビュー UI（Static Assets）はサブプロジェクト2で追加する（§5.4） |
 | Durable Objects | Episode 集約・Saga run（alchemy Domain が管理） |
 | R2 | 成果物（`runs/{runId}/...`）、TTS キャッシュ、市場データキャッシュ |
 | Containers（`apps/renderer`） | `/render`（Remotion）、暫定の `/resolve`（Node 依存のビジュアル解決） |
 | Cron Triggers | パックの schedule による起動 |
-| Secrets | Anthropic / Google / YouTube OAuth リフレッシュトークン / Discord Webhook |
+| Secrets | `JOB_TOKEN_SECRET`（ジョブのコールバック用トークンの HMAC 鍵）。サブプロジェクト2以降で Anthropic / Google / YouTube OAuth リフレッシュトークン / Discord Webhook を追加する |
+| Access | スタックが2つの Access アプリケーションを作る。Worker 全体（workers.dev とプレビュー URL）を守るもの（許可するメールアドレスは配備時の環境変数 `ACCESS_ALLOWED_EMAIL`）と、`/jobs/callback` だけを通す bypass。Worker は Access が通したリクエストに付く `ctx.access` から操作者のメールアドレスを得て、同じ `ACCESS_ALLOWED_EMAIL` と照合する（別の Access アプリケーションに通されても、許可した人しか使えない）。Zero Trust の組織（チームドメイン）はアカウントに1つで変更できないため、スタックでは管理しない |
 
 Containers の上限（2026-12 時点）: 定義済み最大 `standard-4`（4 vCPU / 12 GiB / 20 GB）、カスタムで最大 8 vCPU / 24 GiB / 40 GB。
 
@@ -158,7 +159,7 @@ GenrePack {
 - 想定タイムライン（冬時間）: 07:30 JST 開始 → Collect〜Script 約10分 → レビュー最大2時間 → Voice〜Render 約45分。
 - 公開予約時刻 = max(`publishAt`, 完成時刻 + `lateMargin`)。予定より遅れた場合も公開はするが、Notifier で遅延を通知する。
 
-- 実行時の引数で `window` を上書きできる（パックの値は既定値）。
+- 手動起動では取引日を指定できる。`window` と `settings` は常にパックから導き、クライアントは上書きできない（§6.2）。
 - `review.onTimeout` の既定は `reject`（誤情報の自動公開を防ぐ）。`approve` も設定できる。
 - `settings` は `RequestEpisode` の入力としてそのまま Episode に渡る（domain はパックのレジストリを参照しない）。
 
@@ -170,6 +171,14 @@ GenrePack {
 | `context` | 候補を生まない。Script で関連トピックの背景資料として LLM に渡す。期間は「最新号」単位 | FX Wave（日本語の週次 PDF。Claude API に PDF のまま渡す） |
 
 ### 4.3 成果物（R2: `runs/{runId}/`）
+
+**命名規則（暫定）**: `ArtifactMap` の名前は `"<prefix>.<name>"`（例: `collect.items`、`script.r1`）とし、
+R2 キーは `runs/{runId}/<prefix>/<name>.json` にする（例: `runs/fx-daily:2026-12-24/collect/items.json`）。
+`<prefix>` はステージを表す短い名前で、`Stage` の値とは限らない（ResolveVisuals は `visuals`）。
+サブプロジェクト1の stub（`apps/pipeline/src/outbound/StubStages.ts`）がこの規則で書く。サブプロジェクト2〜4の本物の
+アダプタもこの規則に従う。キーにはまだ Episode の試行（`attempt`）を含めないので、再開（`RetryEpisode`）は
+同じキーを上書きする。試行ごとに残す必要が出たら、そのとき規則を改める。下表は本物のアダプタが作る成果物で、
+stub のプレースホルダの名前（`script.r1`、`visuals.resolved`、`publish.result` など）とは一致しない。
 
 | ステージ | 成果物 | 内容 |
 |---|---|---|
@@ -248,7 +257,7 @@ Cue    = パックで有効なキュー種別の判別共用体
 - 管理 UI（`apps/pipeline` の Static Assets）でトピック・台本・lint 結果を表示する。UI はサブプロジェクト2で作り、サブプロジェクト1では運用 API（HTTP + OpenAPI、Cloudflare Access の背後）だけを提供する。
 - 操作: **承認** / **差し戻し**（コメント付き。同じ Saga 内で Script のみ再実行、Collect・Select の結果は再利用） / **却下**。
 - 差し戻しのループは revision 番号付きで実装する（§6.4）。`review.maxRevisions` を超える差し戻しは `RevisionLimitReached` で拒否され、運用者が承認か却下を選ぶ（自動で却下にはしない）。
-- `review.timeoutMinutes` 経過時は `review.onTimeout` に従う（既定 `reject`）。Policy が `ExpireReview { revision }` を予約し、まだその revision を待っていれば Episode が `onTimeout` に従って決める。
+- `review.timeoutMinutes` 経過時は `review.onTimeout` に従う（既定 `reject`）。Policy が `ExpireReview { attempt, revision }` を予約し、まだその試行のその revision を待っていれば Episode が `onTimeout` に従って決める。
 - ゲート無効時は即時に承認扱いで進む。
 
 ### 5.5 Voice
@@ -284,7 +293,7 @@ Cue    = パックで有効なキュー種別の判別共用体
 
 - YouTube Data API で本編・ショートを予約投稿する。
 - videoId を Episode 集約に記録し、同一 runId での二重アップロードを防ぐ（冪等）。
-- アップロード後の失敗に対する補償は「非公開に戻す」。
+- アップロード後の失敗に対する補償は「非公開に戻す」。公開の直前に `BeginPublish` で Episode に確認を取るが、確認からアップロードまでの間に届いた却下は防げない。その場合もこの補償で非公開に戻す（サブプロジェクト5）。
 - 固定コメントは API で固定できない可能性がある（spike 5）。できない場合は、コメントの投稿のみ自動で行い、固定は手動とする。
 - 未監査の API プロジェクトからのアップロードが非公開に制限される場合（spike 5）、監査が通るまでは PublishGate を有効にし、公開操作は手動で行う。
 
@@ -307,32 +316,40 @@ New → InProgress{stage} ─→ AwaitingReview{revision, candidate} ─┬→ I
 
 | Command | 送り手 | 主な入力 | Event | Rejection |
 |---|---|---|---|---|
-| `RequestEpisode` | cron / 運用者 | runId、packId、window、settings、trigger | `EpisodeRequested` | `AlreadyRequested` |
+| `RequestEpisode` | cron / Worker の手動起動ルート | runId、packId、window、settings、trigger | `EpisodeRequested` | `AlreadyRequested` |
 | `RecordStageCompleted` | Saga | attempt、stage、成果物 | `StageCompleted` | なし |
 | `SubmitForReview` | Saga | attempt、revision、候補 | `ScriptSubmittedForReview`（timeoutMinutes 付き） | なし |
 | `ApproveScript` | 運用者 | revision、by | `ScriptApproved` | `NotAwaitingReview`、`StaleRevision` |
 | `RequestRevision` | 運用者 | revision、comment、by | `RevisionRequested` | `NotAwaitingReview`、`StaleRevision`、`RevisionLimitReached` |
 | `RejectEpisode` | 運用者 | reason、by | `EpisodeRejected` | `NotRequested`、`AlreadyTerminal` |
-| `ExpireReview` | 予約（ReviewDeadline） | revision | `EpisodeRejected` または `ScriptApproved` | なし |
+| `ExpireReview` | 予約（ReviewDeadline） | attempt、revision | `EpisodeRejected` または `ScriptApproved` | なし |
 | `StartJob` | Saga | attempt、job、jobAttempt | `JobStarted`（deadlineMinutes 付き） | なし |
 | `RecordJobResult` | コールバック | attempt、job、jobAttempt、result | `JobFinished` | なし（古い結果は無視） |
 | `ExpireJob` | 予約（JobDeadline） | attempt、job、jobAttempt | `JobFinished`（一時的失敗） | なし |
 | `SubmitForPublish` | Saga | attempt | `PublishApprovalRequested` | なし |
 | `ApprovePublish` | 運用者 | by | `PublishApproved` | `NotAwaitingPublish` |
+| `BeginPublish` | Saga | attempt | `PublishStarted` | なし（進行中でない、別の試行、公開が未承認なら何もしない。Saga は `PublishStarted` が出たときだけ公開する） |
 | `RecordPublished` | Saga | attempt、videoIds | `EpisodePublished` | なし（公開済みなら無視） |
 | `MarkFailed` | Saga の finalizer | attempt、stage、reason | `EpisodeFailed` | なし（終端や別の試行なら無視） |
 | `RetryEpisode` | 運用者 | fromStage?（省略時は失敗したステージ） | `EpisodeRetried`（attempt + 1、再利用するステージ付き） | `NotFailed` |
 
 Policy は集約の状態を読めないため、イベントに必要な値（attempt、revision、settings 由来のタイムアウト）を載せる。Policy は次の4つ: `EpisodeOrchestration`（Saga の起動・signal・却下時の interrupt）、`ReviewDeadline`、`JobDeadline`、`Notifications`。
 
-運用 API の操作者（`by`）は、当面クライアントが送る値を使う（Access の JWT のメールアドレスで上書きするのはサブプロジェクト2）。
+運用 API の操作者（`by`）は、当面クライアントが送る値を使う（`ctx.access` のメールアドレスで上書きするのはサブプロジェクト2）。
+
+`RequestEpisode` は運用 API（HTTP）に公開しない。クライアントが settings を送れると、レビューのゲートを外せてしまうため。運用者の手動起動は Worker のルート `POST /api/episodes/start`（Access の背後）で受け付ける。受け取るのは `packId` と任意の `tradingDate`（パックのタイムゾーンの暦日）だけで、Worker がパックのレジストリから window（指定した取引日、省略時は直近のセッション終了から `lookbackHours` 遡る）と settings を導き、`trigger: "manual"` で in-process に `RequestEpisode` を送る。未知のパックは 404、取引日の誤り（対象外の曜日、まだ終了していないセッション、7日より前のセッション）は 422、作成済み（`AlreadyRequested`）は 409 を返す。
 
 ### 6.3 不変条件（`Verify.aggregate` で検証）
 
 - 公開は1 Episode につき最大1回（`EpisodePublished` は高々1件）。
 - 承認・差し戻しは現在の revision に対してのみ有効。
-- `Published` / `Rejected` は終端で、以後どの Command も状態を変えない。`Failed` は `RetryEpisode` でのみ抜けられる。
+- `Published` / `Rejected` は終端で、以後どの Command も状態を変えない。`Failed` は `RetryEpisode` または `RejectEpisode` でのみ抜けられる。
 - revision 数は `review.maxRevisions` を超えない。
+
+既知の制約: alchemy の Verify は `Schema.Record`（index signature を持つ schema）を作れない値として扱う。
+`ArtifactMap` を運ぶコマンド（`RecordStageCompleted`、`SubmitForReview`、`RecordJobResult` の成功）を含む列は探索で実コードに再生されず、
+`AwaitingReview` 以降のレビューのループは探索に入らない。上の規則はコマンドごとの証明で `checked` に留まり、
+レビューのループは Review / Idempotency の Story で担保する。テストはこの種類の未検証だけを既知として許す。
 
 ### 6.4 Saga の試行と再開
 
@@ -345,14 +362,14 @@ Policy は集約の状態を読めないため、イベントに必要な値（a
 ### 6.5 ジャンルパックの読み込み
 
 - ジャンルパックは `apps/pipeline` が静的に import し、`packId` をキーにしたレジストリに登録する（実行時の動的ロードはしない）。
-- マニフェストはスキーマで検証し、テストで全パックを検証する。マニフェストが参照するプラグインの Layer が揃っていない場合は型エラーにする。
+- マニフェストはスキーマ（`GenrePack`。タイムゾーンは Intl.DateTimeFormat が受け付けるものに限る）で検証し、テスト（`apps/pipeline/test/packs.test.ts`）で全パックの検証と id の一意性を確かめる。マニフェストが参照するプラグインの Layer が揃っていない場合は型エラーにする。
 - パックに有効なビジュアル種別から、台本スキーマ（判別共用体）をパックごとに生成する。
 
 ## 7. リポジトリ構成
 
 ```
 apps/                         デプロイ単位（組み立てのみ。ロジックを持たない）
-  pipeline/                   Worker：Domain ホスト、Cron、レビュー UI、Layer の組み立て
+  pipeline/                   Worker：Domain ホスト、Cron、運用 API、レビュー UI（サブプロジェクト2）、Layer の組み立て
   renderer/                   コンテナ：/render（Remotion）、暫定 /resolve
                               ローカルの Remotion Studio とフィクスチャ
 packages/
@@ -370,11 +387,11 @@ packages/
     visual-key-number/
   genres/
     fx-daily/                 マニフェスト、persona、glossary
-alchemy.run.ts                スタック定義（stage: dev / prod）
+alchemy.run.ts                スタック定義（stage: dev / prod。stub を配線している間は dev 以外への配備を止める）
 ```
 
 **依存の向き**: `apps → genres → plugins → core/domain`、`apps → core/adapters → core/domain`。
-`core/domain` は他のどのパッケージにも依存しない。パッケージの依存宣言と oxlint の import 制限で機械的に強制する。
+`core/domain` はワークスペースの他のパッケージ（adapters・apps・genres・plugins）にも、Cloudflare 固有の実装（`@alchemy.run/cloudflare`）にも依存しない（依存してよいのは `effect`・`alchemy`・`@alchemy.run/domain`）。パッケージの依存宣言と oxlint の import 制限（`.oxlintrc.json` の `no-restricted-imports`。サブパスや相対パスの import も対象）で機械的に強制する。genres は adapters・apps・`@alchemy.run/cloudflare` に、adapters と plugins は apps・genres に依存しない。
 
 ## 8. エラー処理
 
@@ -409,6 +426,7 @@ alchemy.run.ts                スタック定義（stage: dev / prod）
 2. **`dukascopy-node` の workerd 動作**: 動作すれば `/resolve` を `apps/pipeline` に移す。
 3. **investingLive RSS の取得条件**: ルートの `/feed` は 403。カテゴリ別フィード（`/feed/news/` 等）と UA の条件を確認する。
 4. **alchemy v2 beta の組み合わせ**: Domain（集約 + Saga + DurableDeferred）、R2、Cron、Access を1スタックで動かせること（サブプロジェクト1で実施。ジョブのコールバックは手動で送って確かめる）。Containers の起動とコールバックはサブプロジェクト4で確かめる。
+   - **結果（2026-12-29）**: dev で、手動開始 → レビュー待ち → 承認 → ジョブのコールバック → 公開まで通った（手順と結果は `docs/runbooks/dev-e2e.md`）。Access は、パス単位（`/api`）でも Worker 単位でも workers.dev で効き、パス単位の bypass が Worker 単位の保護より優先されることを確かめた。R2 の成果物の目視と、cron による自動開始は未確認。
 5. **YouTube Data API の制約**: 未監査プロジェクトからのアップロードの公開範囲制限と監査手続き、API でのコメント固定の可否、カスタムサムネイルの要件（チャンネルの確認状態）を公式ドキュメントで確認する。
 
 ### 11.1 未決事項（ユーザー確認）
