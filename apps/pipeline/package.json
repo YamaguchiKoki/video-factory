@@ -15,6 +15,8 @@
     "@vf/adapters": "workspace:*",
     "@vf/domain": "workspace:*",
     "@vf/genre-fx-daily": "workspace:*",
+    "@vf/source-html-pdf-index": "workspace:*",
+    "@vf/source-rss": "workspace:*",
     "alchemy": "catalog:",
     "effect": "catalog:"
   },

@@ -22,14 +22,15 @@ import { packs } from "./packs.ts";
 import { PipelineApi, PipelineApiLive } from "./operator/OperatorHttp.ts";
 import { R2ArtifactStore } from "./outbound/R2ArtifactStore.ts";
 import { route } from "./route.ts";
-import { StubStages } from "./outbound/StubStages.ts";
+import { ContentStages } from "./outbound/ContentStages.ts";
 
 /**
  * 1つの Layer: Durable Objects でホストしたモデルと、それが要求する全アダプタ。
  * ジョブの秘密鍵は1度だけ読み、stub のレンダラ（署名）と Worker（検証）で共有する。
+ * Newsroom は Claude を呼ぶので、`ANTHROPIC_API_KEY` を配備時の環境変数で渡す（ClaudeClientLive が初期化で読む）。
  */
 const PipelineLive = VideoFactory.layer(VideoFactoryHandlers).pipe(
-  Layer.provide(Layer.mergeAll(StubStages, LogNotifier)),
+  Layer.provide(Layer.mergeAll(ContentStages, LogNotifier)),
   Layer.provide(R2ArtifactStore),
   Layer.provideMerge(JobSecretLive),
   Layer.provide(DomainCloudflare.layerDurableObjects()),
