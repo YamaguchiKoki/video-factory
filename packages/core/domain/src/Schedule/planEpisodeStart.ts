@@ -29,6 +29,27 @@ export interface PlannedStart {
 }
 
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+/** セッション終了 `closeAt` から `lookbackHours` 遡った対象期間。 */
+export const windowBefore = (closeAt: Date, lookbackHours: number): Window => ({
+  from: new Date(closeAt.getTime() - lookbackHours * HOUR).toISOString(),
+  to: closeAt.toISOString(),
+});
+
+/**
+ * 取引日 `YYYY-MM-DD`（現地の暦日）のセッション終了。形式が誤っている、暦にない、
+ * または対象の曜日でなければ null。
+ */
+export const sessionCloseOn = (tradingDate: string, schedule: SessionSchedule): Date | null => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(tradingDate);
+  if (match === null) return null;
+  const [, year, month, day] = match.map(Number) as [number, number, number, number];
+  const date = addDays({ year, month, day }, 0);
+  if (formatLocalDate(date) !== tradingDate) return null;
+  if (!schedule.weekdays.includes(date.weekday)) return null;
+  return zonedTimeToUtc(date, schedule.time, schedule.timeZone);
+};
 
 /** `now` 以前で最も新しいセッション終了。7日以内に無ければ null。 */
 export const latestSessionClose = (
@@ -54,10 +75,9 @@ export const planEpisodeStart = (now: Date, rule: StartRule): PlannedStart | nul
   const elapsed = now.getTime() - close.closeAt.getTime();
   if (elapsed < rule.schedule.startAfterMinutes * MINUTE) return null;
   if (elapsed > rule.schedule.maxDelayMinutes * MINUTE) return null;
-  const from = new Date(close.closeAt.getTime() - rule.window.lookbackHours * 60 * MINUTE);
   return {
     runId: runIdOf(rule.id, close.tradingDate),
     tradingDate: close.tradingDate,
-    window: { from: from.toISOString(), to: close.closeAt.toISOString() },
+    window: windowBefore(close.closeAt, rule.window.lookbackHours),
   };
 };

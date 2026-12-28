@@ -1,6 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
 import { PackId } from "../src/Episode/Episode.id.ts";
-import { planEpisodeStart, type StartRule } from "../src/Schedule/planEpisodeStart.ts";
+import {
+  planEpisodeStart,
+  sessionCloseOn,
+  type StartRule,
+  windowBefore,
+} from "../src/Schedule/planEpisodeStart.ts";
 
 const rule: StartRule = {
   id: PackId.make("fx-daily"),
@@ -43,5 +48,38 @@ describe("planEpisodeStart", () => {
 
   it("月曜のクローズ前は、金曜分を遅れて作らない", () => {
     expect(at("2026-12-28T21:30:00Z")).toBeNull();
+  });
+});
+
+describe("sessionCloseOn", () => {
+  it("取引日のクローズ時刻を返す（冬時間）", () => {
+    expect(sessionCloseOn("2026-12-24", rule.schedule)?.toISOString()).toBe(
+      "2026-12-24T22:00:00.000Z",
+    );
+  });
+
+  it("夏時間も現地時刻で計算する", () => {
+    expect(sessionCloseOn("2026-07-15", rule.schedule)?.toISOString()).toBe(
+      "2026-07-15T21:00:00.000Z",
+    );
+  });
+
+  it("対象の曜日でなければ null", () => {
+    expect(sessionCloseOn("2026-12-26", rule.schedule)).toBeNull();
+  });
+
+  it("暦にない日付や形式の誤りは null", () => {
+    expect(sessionCloseOn("2026-02-30", rule.schedule)).toBeNull();
+    expect(sessionCloseOn("2026-2-3", rule.schedule)).toBeNull();
+    expect(sessionCloseOn("2026-12-24T00:00", rule.schedule)).toBeNull();
+  });
+});
+
+describe("windowBefore", () => {
+  it("クローズから lookbackHours 遡った期間", () => {
+    expect(windowBefore(new Date("2026-12-24T22:00:00Z"), 24)).toEqual({
+      from: "2026-12-23T22:00:00.000Z",
+      to: "2026-12-24T22:00:00.000Z",
+    });
   });
 });
