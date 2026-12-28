@@ -1,7 +1,7 @@
 # サブプロジェクト2: コンテンツ（Collect → Select → Script）
 
 - 日付: 2026-12-29
-- ステータス: 設計承認済み（実装前）
+- ステータス: 実装済み（dev の E2E は Task 15）
 - 全体設計: `docs/superpowers/specs/2026-12-28-video-factory-design.md`（以下「全体 spec」）。本書は全体 spec の §4・§5.1〜5.3 を具体化し、ずれる点を明記する。
 
 ## 1. 範囲
@@ -34,6 +34,9 @@ UA を付けた取得で、`https://investinglive.com/feed/`、`/feed/news/`、`
 （要約）だけ。ZeroHedge の25件は約11時間分で、24時間の対象期間を覆えない（取れた範囲で続行する）。
 `?paged=2` は1ページ目と同じ内容を返す（過去へ遡れない）。FX Wave の一覧ページ
 （`https://www.matsui.co.jp/fx/market/fx_wave/`）は 200 で、通貨ごとの PDF（`/assets/fx/v2/pdf/usd_1.pdf` など）へのリンクを持つ。
+
+実装後の smoke（同日）は investingLive 50 件、ZeroHedge 25 件、FX Wave 3 件。FX Wave の一覧には USD・GBP・AUD の PDF しか無く、
+EUR・JPY などは取れない。fx-daily の台本の文脈は、当面この3通貨に限られる（一覧に増えれば自動で拾う）。
 
 ## 2. パッケージ
 

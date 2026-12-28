@@ -1,7 +1,7 @@
 # dev への配備と E2E（サブプロジェクト1・spike 4）
 
-stub のステージで、手動開始 → レビュー → 承認 → ジョブのコールバック → 公開までを、
-Cloudflare 上の dev stage で通す手順。`<host>` は配備の出力の `url` のホスト名
+手動開始 → レビュー → 承認 → ジョブのコールバック → 公開までを、Cloudflare 上の dev stage で通す手順。
+Newsroom（collect・select・台本）は本物（サブプロジェクト2）で、Studio と Channel は stub のまま。`<host>` は配備の出力の `url` のホスト名
 （`<worker>.<account-subdomain>.workers.dev`）に読み替える。
 
 ## 前提（アカウントごとに1回）
@@ -21,20 +21,24 @@ Cloudflare 上の dev stage で通す手順。`<host>` は配備の出力の `ur
 
 ## 配備
 
-配備時に渡す値は2つ。どちらもファイルに書かず、シェルの環境変数で渡す。
+配備時に渡す値は3つ。どちらもファイルに書かず、シェルの環境変数で渡す。
 
 | 変数 | 中身 |
 |---|---|
 | `JOB_TOKEN_SECRET` | ジョブのコールバック用トークンの HMAC 鍵（32 バイト以上）。`openssl rand -hex 32` で作る |
 | `ACCESS_ALLOWED_EMAIL` | 運用 API を使ってよい人のメールアドレス。Access のポリシーに使い、Worker も同じ値と照合する |
+| `ANTHROPIC_API_KEY` | Claude API のキー（Claude Console で作る）。Worker の secret として束縛される。収集・選定・台本で使う。未設定だと deploy の plan が ConfigError で止まる |
 
 ```
-JOB_TOKEN_SECRET=... ACCESS_ALLOWED_EMAIL=... pnpm run deploy --stage dev        # plan を見る
-JOB_TOKEN_SECRET=... ACCESS_ALLOWED_EMAIL=... pnpm run deploy --stage dev --yes  # 配備する
+JOB_TOKEN_SECRET=... ACCESS_ALLOWED_EMAIL=... ANTHROPIC_API_KEY=... pnpm run deploy --stage dev        # plan を見る
+JOB_TOKEN_SECRET=... ACCESS_ALLOWED_EMAIL=... ANTHROPIC_API_KEY=... pnpm run deploy --stage dev --yes  # 配備する
 ```
 
 - E2E の途中で配備し直すときは、`JOB_TOKEN_SECRET` を同じ値のままにする。変えると、stub がログに出したトークンが無効になる。
 - 初回の配備は、alchemy の状態ストアを作った直後に `State store request failed (DecodeError, HTTP 404)` で止まることがある。反映待ちなので、少し待ってやり直せば通る。
+- 配備した dev では、weekday の cron が毎日 Claude の Opus（effort high、FX Wave の PDF 付き）を呼ぶ。費用が出るので、使わない期間は止める。
+  止めるには、`apps/pipeline/src/PipelineWorker.ts` の `Cloudflare.Workers.cron(...)` を外して配備し直すか、`pnpm exec alchemy destroy --stage dev` で stage ごと消す。
+  Anthropic の Console で、キーに使用量の上限を付けておくとよい。
 - Access の設定を変えた直後の数十秒は、古い設定と新しい設定が混ざった応答が返る。確認は少し待ってから行う。
 
 ## Access の構成
@@ -62,10 +66,26 @@ Worker は許可したメールアドレスと照合するので、`ACCESS_ALLOW
 stage は既定（`dev_$USER`）のまま動かす。配備済みの stage（`--stage dev`）で動かすと、その stage の Access と Worker が
 ローカル用に置き換えられる。
 
+ダミーの値でも起動はするが、Episode を開始すると選定で失敗する。
+
 ```
-JOB_TOKEN_SECRET=... ACCESS_ALLOWED_EMAIL=dev@localhost pnpm exec alchemy dev
+JOB_TOKEN_SECRET=... ACCESS_ALLOWED_EMAIL=dev@localhost ANTHROPIC_API_KEY=... pnpm exec alchemy dev
 curl -X POST http://localhost:<port>/api/episodes/start -H 'content-type: application/json' -d '{"packId":"fx-daily"}'
 ```
+
+## ソースの確認（smoke テスト）
+
+配備の前に、実際のソースを読めるかを確かめる。鍵は要らない（Claude は呼ばない）。件数だけを出し、記事の本文は出さない。
+
+```
+VF_SMOKE=1 pnpm --filter @vf/pipeline exec vitest run test/smoke/sources.test.ts
+```
+
+fx-daily の3ソース（investingLive、ZeroHedge、FX Wave）を、`FetchHttp` と本物の `sourcePlugins` で読み、ソースごとの件数を出す。
+どれかが失敗すれば落ちる。`VF_SMOKE` が無いときはスキップされるので、`pnpm check` には影響しない。
+2026-12-29 の結果は investingLive 50 件、ZeroHedge 25 件、FX Wave 3 件。
+
+FX Wave は、現状 USD・GBP・AUD の PDF しか一覧に無い。EUR・JPY など、ほかの通貨の資料は台本の文脈に入らない。
 
 ## E2E
 
@@ -89,6 +109,11 @@ cloudflared access login https://<host>
    cloudflared access curl https://<host>/api/EpisodeStatus/fx-daily%3A<取引日>
    # => "status":"awaiting-review","revision":1,"completedStages":["collect","select"]
    ```
+
+   `candidate` に `script.r1`・`script.short-r1`・`script.lint-r1` がある。
+
+   **台本を確かめる。** R2 の `runs/fx-daily:<取引日>/script/r1.json` と `lint-r1.json` を読む
+   （ダッシュボード、または `alchemy` の R2 の操作）。`collect/items.json` の `statuses` で、ソースごとの取得状況を確かめる。
 
 3. **台本を承認する。** Domain の Api は本文を `input` で包む。
 
@@ -141,3 +166,13 @@ cloudflared access login https://<host>
 | 6. 公開 | `published`、全ステージ完了、videoIds は stub の値 |
 | 7. R2 | 未確認（ダッシュボードで確認する） |
 | 8. cron | 未確認（次のセッション終了後に確認する） |
+
+## 結果（サブプロジェクト2、dev）
+
+実施は Task 15。
+
+| 手順 | 結果 |
+|---|---|
+| smoke テスト | 2026-12-29: investingLive 50、ZeroHedge 25、FX Wave 3 |
+| 1〜2. 開始・台本 | 未実施 |
+| 台本の確認（R2） | 未実施 |
