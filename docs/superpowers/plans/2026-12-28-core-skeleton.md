@@ -1,0 +1,4320 @@
+# コア骨格（サブプロジェクト1）実装計画
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Episode 集約と ProduceEpisode Saga を中心に、全ステージを stub の外部システムで通し切れるパイプラインの骨格を作り、Cloudflare の dev stage で cron → Saga → レビュー → ジョブコールバック → 公開記録まで動かす（spike 4）。
+
+**Architecture:** `packages/core/domain` は `@alchemy.run/domain` と `effect` だけに依存する純粋なモデル（集約・コマンド・イベント・Saga・Policy・View・Api・スケジュール計算・ジャンルパックのスキーマ）。外部とのやり取りはステージ単位の ExternalSystem（Newsroom / Studio / Channel）と Context.Service ポート（Notifier）で宣言する。`packages/core/adapters` はジャンルに依存しない実装（ArtifactStore、JobToken）、`apps/pipeline` は Worker・Cron・運用 API・ジョブコールバック・stub アダプタを組み立てる。
+
+**Tech Stack:** pnpm workspace、TypeScript 5.9、effect ~4.2.0、alchemy / @alchemy.run/domain / @alchemy.run/cloudflare 2.0.0-beta.88（厳密固定）、@effect/vitest ~4.2.0、vitest 4.x、oxlint、oxfmt、jose（Cloudflare Access JWT 検証）。
+
+**Spec:** `docs/superpowers/specs/2026-12-28-video-factory-design.md`（§6 がこの計画の対象）
+
+---
+
+## 前提と注意
+
+- **alchemy v2 はベータ版。** この計画のコードは `alchemy-run/alchemy` リポジトリの `examples/cloudflare-domain`（銀行サンプル）と `packages/domain/skills/alchemy-domain/references/*.md` に合わせて書いている。型やシグネチャが合わない場合は、推測で直さずに次を開いて流儀を合わせること。
+  - 集約・コマンド・Saga・Policy: `examples/cloudflare-domain/packages/domain/src/Transfer/*.ts`
+  - Story: `examples/cloudflare-domain/packages/domain/test/Bank.story.test.ts`、`packages/domain/skills/alchemy-domain/references/testing.md`
+  - Worker でのホスト: `packages/domain/skills/alchemy-domain/references/hosting.md`、`examples/cloudflare-domain/packages/server/src/BankWorker.ts`
+  - Cron: `website/src/content/docs/cloudflare/messaging/cron.mdx`
+  - R2: `website/src/content/docs/cloudflare/data/r2.mdx`
+  - Worker の env とシークレット: `examples/cloudflare-dev/alchemy.run.ts`、`examples/cloudflare-dev/src/EffectWorker.ts`
+- **Task 7 は walking skeleton（設計の前提を実地で確かめる）。** Saga のキー `{runId}#{attempt}` と、実行時に名前を組み立てる DurableDeferred（`review#1` など）が動くことを確かめる。失敗した場合は Task 8 以降に進まず、フォールバック設計（1エピソード1 run、`retry#{n}` の Deferred で待つ）に切り替えるかをユーザーに相談する。
+- **Story の厳密さ。** Story は、assert していないイベント・stub への呼び出し・Saga の異常終了があると失敗する。そのため各シナリオは Saga の終了（Completed / Rejected / Interrupted）まで書き切る。繰り返し出てくる手順は `test/steps.ts` のヘルパーにまとめる（Task 7 で作る）。
+- **Notifier と ArtifactStore は ExternalSystem ではなく Context.Service ポートにする。** ExternalSystem にすると、Story が全呼び出しへの応答を要求するため。
+- **Verify には時間制限を設ける。** §6.3 の規則を invariants / transitions として書き、`Verify.aggregate` が通ることだけを完了条件にする。全規則の `proved` は追わない。
+
+## spec からの変更（Task 18 で spec に反映する）
+
+- §3.3 のポートは、domain から見るとステージ単位の ExternalSystem（Newsroom / Studio / Channel）になる。NewsSource / SignalProvider / VisualResolver などの部品インターフェースは、これらのアダプタの内側（サブプロジェクト2・4）で扱う。
+- §6.2 で、システムが送るコマンド（RecordStageCompleted / MarkFailed / RecordPublished / SubmitForReview / StartJob / RecordJobResult / SubmitForPublish）は reject しない。状態が合わないときは `[]` を返す（何もしない）。ステップと Policy は少なくとも1回は実行され、再実行されうるため。
+- レビューのタイムアウトは `ExpireReview { revision }`（reject しないコマンド）を Policy が予約して実現する。結果は Episode が `onTimeout` に従って決める。
+- ジョブ用に `StartJob` / `RecordJobResult` / `ExpireJob` と、イベント `JobStarted` / `JobFinished` を追加する。
+- `RequestEpisode` は、パックから導いた `EpisodeSettings`（ゲートの有無、タイムアウト、最大差し戻し回数、PublishGate、レンダリングの期限と最大試行回数）を受け取る。domain はパックのレジストリを参照しない。
+- 差し戻しの上限を超えた場合は、`RequestRevision` が `RevisionLimitReached` で拒否される。そのうえで運用者が却下する（自動で却下扱いにはしない）。
+- 運用 API は Cloudflare Access の背後に置き、Worker 側でも Access の JWT を検証する。
+- レビュー UI（画面）はサブプロジェクト2で作る。このサブプロジェクトでは運用 API（HTTP + OpenAPI）だけを提供する。
+- 取引所の休場日は考慮しない（平日判定のみ）。
+
+## ファイル構成
+
+```
+package.json                         ルート：スクリプト、devDependencies
+pnpm-workspace.yaml                  globs と catalog（バージョン固定）
+tsconfig.base.json                   共通コンパイラ設定
+tsconfig.json                        solution（全パッケージを参照）
+tsconfig.stack.json                  alchemy.run.ts 用
+.oxlintrc.json / .oxfmtrc.json       lint / format 設定（domain の import 制限を含む）
+.gitignore / .node-version
+alchemy.run.ts                       スタック定義
+
+packages/core/domain/                @vf/domain
+  package.json / tsconfig.json / vitest.config.ts
+  src/
+    Episode/
+      Episode.id.ts                  RunId, PackId, SagaKey, runIdOf, sagaKeyOf
+      Stage.ts                       STAGES, Stage, stagesBefore, nextStage
+      Values.ts                      Window, ArtifactMap, StageRecord, Trigger, JobResult
+      EpisodeSettings.ts             EpisodeSettings
+      EpisodeState.ts                EpisodeState, isActive, progressOf
+      SharedEvents.ts                ScriptApproved, EpisodeRejected, JobFinished（複数コマンドで共有）
+      NotAwaitingReview.rejection.ts / StaleRevision.rejection.ts
+      RequestEpisode.command.ts      + EpisodeRequested, AlreadyRequested
+      RecordStageCompleted.command.ts+ StageCompleted
+      SubmitForReview.command.ts     + ScriptSubmittedForReview
+      ApproveScript.command.ts
+      RequestRevision.command.ts     + RevisionRequested, RevisionLimitReached
+      RejectEpisode.command.ts       + NotRequested, AlreadyTerminal
+      ExpireReview.command.ts
+      StartJob.command.ts            + JobStarted
+      RecordJobResult.command.ts
+      ExpireJob.command.ts
+      SubmitForPublish.command.ts    + PublishApprovalRequested
+      ApprovePublish.command.ts      + PublishApproved, NotAwaitingPublish
+      RecordPublished.command.ts     + EpisodePublished
+      MarkFailed.command.ts          + EpisodeFailed
+      RetryEpisode.command.ts        + EpisodeRetried, NotFailed
+      Episode.aggregate.ts
+      ProduceEpisode.saga.ts         Saga + Deferred 定義
+      EpisodeOrchestration.policy.ts Saga の起動・signal・interrupt
+      ReviewDeadline.policy.ts       ExpireReview を予約
+      JobDeadline.policy.ts          ExpireJob を予約
+      Notifications.policy.ts        Notifier へ通知
+      EpisodeStatus.view.ts
+    Production/
+      StageFailure.rejection.ts
+      Newsroom.external.ts           collect / select / write
+      Studio.external.ts             narrate / resolveVisuals / startRender / package
+      Channel.external.ts            publish
+      Notifier.ts                    Context.Service ポート + memoryNotifier
+    Schedule/
+      zonedTime.ts                   タイムゾーン計算（Intl のみ）
+      planEpisodeStart.ts            直近のセッション終了と開始判定
+    Pack/
+      GenrePack.ts                   GenrePack スキーマ
+    VideoFactory.model.ts            Domain.Model + VideoFactoryHandlers
+    OperatorApi.api.ts               運用者向け Api
+    JobsApi.api.ts                   ジョブコールバック用 Api
+  test/
+    fixtures.ts                      共通の値（RUN、settings など）
+    steps.ts                         Story の手順ヘルパー
+    Stage.test.ts / zonedTime.test.ts / planEpisodeStart.test.ts / GenrePack.test.ts
+    Model.test.ts                    モデル定義の健全性
+    Pipeline.story.test.ts           正常系（ゲート OFF / ON）
+    Review.story.test.ts             承認・差し戻し・却下・タイムアウト
+    Jobs.story.test.ts               ジョブの再試行・期限・古い結果
+    Failure.story.test.ts            ステージの失敗・一時的失敗のリトライ・RetryEpisode
+    Publish.story.test.ts            PublishGate
+    Rejections.story.test.ts         各コマンドの拒否
+    Episode.verify.test.ts           invariants / transitions
+
+packages/core/adapters/              @vf/adapters
+  src/ArtifactStore.ts               ポート + memoryArtifactStore
+  src/JobToken.ts                    HMAC 署名・検証
+  src/LogNotifier.ts                 Notifier のログ実装
+  test/JobToken.test.ts / ArtifactStore.test.ts
+
+packages/genres/fx-daily/            @vf/genre-fx-daily
+  src/fxDaily.ts                     GenrePack（コアの項目のみ）
+  test/fxDaily.test.ts
+
+apps/pipeline/                       @vf/pipeline
+  src/R2ArtifactStore.ts
+  src/StubStages.ts                  Newsroom / Studio / Channel の stub（R2 にプレースホルダを書く）
+  src/AccessAuth.ts                  Cloudflare Access JWT の検証
+  src/packs.ts                       パックのレジストリ
+  src/cron.ts                        cron の処理
+  src/PipelineWorker.ts              Worker
+  test/AccessAuth.test.ts / cron.test.ts
+```
+
+---
+
+### Task 1: リポジトリ基盤
+
+**Files:**
+- Create: `package.json`, `pnpm-workspace.yaml`, `tsconfig.base.json`, `tsconfig.json`, `tsconfig.stack.json`, `.oxlintrc.json`, `.oxfmtrc.json`, `.gitignore`, `.node-version`
+
+- [ ] **Step 1: ルートの設定ファイルを作成**
+
+`package.json`:
+```json
+{
+  "name": "video-factory",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "pnpm -r test",
+    "typecheck": "tsc -b",
+    "lint": "oxlint",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "check": "pnpm fmt:check && pnpm lint && pnpm typecheck && pnpm test",
+    "dev": "alchemy dev",
+    "deploy": "alchemy deploy",
+    "destroy": "alchemy destroy"
+  },
+  "dependencies": {
+    "@alchemy.run/cloudflare": "catalog:",
+    "@alchemy.run/domain": "catalog:",
+    "@vf/pipeline": "workspace:*",
+    "alchemy": "catalog:",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "catalog:",
+    "@effect/platform-node": "catalog:",
+    "oxfmt": "catalog:",
+    "oxlint": "catalog:",
+    "typescript": "catalog:"
+  }
+}
+```
+
+`pnpm-workspace.yaml`:
+```yaml
+packages:
+  - apps/*
+  - packages/core/*
+  - packages/plugins/*
+  - packages/genres/*
+
+catalog:
+  alchemy: 2.0.0-beta.88
+  "@alchemy.run/domain": 2.0.0-beta.88
+  "@alchemy.run/cloudflare": 2.0.0-beta.88
+  effect: ~4.2.0
+  "@effect/vitest": ~4.2.0
+  "@effect/platform-node": ~4.2.0
+  "@cloudflare/workers-types": ^5.0.0
+  vitest: ^4.1.8
+  typescript: ~5.9.3
+  oxlint: ^1.99.0
+  oxfmt: ^0.84.0
+  jose: ^6.0.0
+```
+
+`tsconfig.base.json`:
+```json
+{
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "target": "ESNext",
+    "lib": ["ESNext"],
+    "module": "Preserve",
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": []
+  }
+}
+```
+
+`tsconfig.json`:
+```json
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/core/domain" },
+    { "path": "./packages/core/adapters" },
+    { "path": "./packages/genres/fx-daily" },
+    { "path": "./apps/pipeline" },
+    { "path": "./tsconfig.stack.json" }
+  ]
+}
+```
+
+`tsconfig.stack.json`:
+```json
+{
+  "extends": "./tsconfig.base.json",
+  "include": ["alchemy.run.ts"],
+  "compilerOptions": { "types": ["@cloudflare/workers-types"] }
+}
+```
+
+`.oxlintrc.json`（domain から基盤・アプリ側への import を禁止し、依存の向きを強制する）:
+```json
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "categories": { "correctness": "error", "suspicious": "warn" },
+  "ignorePatterns": ["**/node_modules/**", ".alchemy/**"],
+  "overrides": [
+    {
+      "files": ["packages/core/domain/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              { "group": ["@alchemy.run/cloudflare*", "@vf/adapters*", "@vf/pipeline*", "@vf/genre-*", "@vf/plugin-*"], "message": "core/domain は @alchemy.run/domain と effect にのみ依存する" }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["packages/core/adapters/**", "packages/plugins/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          { "patterns": [{ "group": ["@vf/pipeline*", "@vf/genre-*"], "message": "apps / genres に依存してはいけない" }] }
+        ]
+      }
+    }
+  ]
+}
+```
+
+`.oxfmtrc.json`:
+```json
+{ "printWidth": 100 }
+```
+
+`.gitignore`:
+```
+node_modules/
+.alchemy/
+.env
+.env.*
+*.log
+```
+
+`.node-version`:
+```
+22
+```
+
+- [ ] **Step 2: インストールが通ることを確認**
+
+Run: `pnpm install`
+Expected: エラーなく完了する（ワークスペース配下にパッケージが無いという警告は可）。
+
+- [ ] **Step 3: コミット**
+
+```bash
+git add package.json pnpm-workspace.yaml tsconfig.base.json tsconfig.json tsconfig.stack.json .oxlintrc.json .oxfmtrc.json .gitignore .node-version pnpm-lock.yaml
+git commit -m "chore: pnpm workspace と lint/format/tsconfig の基盤を追加"
+```
+
+---
+
+### Task 2: domain パッケージと値オブジェクト
+
+**Files:**
+- Create: `packages/core/domain/package.json`, `packages/core/domain/tsconfig.json`, `packages/core/domain/vitest.config.ts`
+- Create: `packages/core/domain/src/Episode/Episode.id.ts`, `Stage.ts`, `Values.ts`, `EpisodeSettings.ts`
+- Test: `packages/core/domain/test/Stage.test.ts`
+
+- [ ] **Step 1: パッケージ設定を作成**
+
+`packages/core/domain/package.json`:
+```json
+{
+  "name": "@vf/domain",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": { "./*": "./src/*.ts" },
+  "scripts": { "test": "vitest run" },
+  "dependencies": {
+    "@alchemy.run/domain": "catalog:",
+    "alchemy": "catalog:",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@effect/platform-node": "catalog:",
+    "@effect/vitest": "catalog:",
+    "vitest": "catalog:"
+  }
+}
+```
+
+`packages/core/domain/tsconfig.json`:
+```json
+{
+  "extends": "../../../tsconfig.base.json",
+  "include": ["src/**/*.ts", "test/**/*.ts", "vitest.config.ts"]
+}
+```
+
+`packages/core/domain/vitest.config.ts`:
+```ts
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  test: { include: ["test/**/*.test.ts"], testTimeout: 30_000 },
+});
+```
+
+- [ ] **Step 2: 失敗するテストを書く**
+
+`packages/core/domain/test/Stage.test.ts`:
+```ts
+import { describe, expect, it } from "@effect/vitest";
+import { nextStage, STAGES, stagesBefore } from "../src/Episode/Stage.ts";
+import { runIdOf, sagaKeyOf, PackId } from "../src/Episode/Episode.id.ts";
+
+describe("Stage", () => {
+  it("全ステージをパイプラインの順に並べる", () => {
+    expect(STAGES).toEqual([
+      "collect",
+      "select",
+      "script",
+      "voice",
+      "resolveVisuals",
+      "render",
+      "package",
+      "publish",
+    ]);
+  });
+
+  it("stagesBefore は指定ステージより前だけを返す", () => {
+    expect(stagesBefore("script")).toEqual(["collect", "select"]);
+    expect(stagesBefore("collect")).toEqual([]);
+  });
+
+  it("nextStage は次のステージを返し、最後は null", () => {
+    expect(nextStage("collect")).toBe("select");
+    expect(nextStage("publish")).toBeNull();
+  });
+});
+
+describe("Episode ids", () => {
+  it("runId はパックと取引日、Saga のキーは runId と試行番号から作る", () => {
+    const runId = runIdOf(PackId.make("fx-daily"), "2026-12-24");
+    expect(runId).toBe("fx-daily:2026-12-24");
+    expect(sagaKeyOf(runId, 2)).toBe("fx-daily:2026-12-24#2");
+  });
+});
+```
+
+- [ ] **Step 3: テストが失敗することを確認**
+
+Run: `pnpm install && pnpm --filter @vf/domain test`
+Expected: FAIL（`../src/Episode/Stage.ts` が見つからない）
+
+- [ ] **Step 4: 実装**
+
+`packages/core/domain/src/Episode/Episode.id.ts`:
+```ts
+import * as Schema from "effect/Schema";
+
+/** 1本の動画制作を表す id: `{packId}:{取引日}`。同じ取引日の Episode は1つだけ。 */
+export const RunId = Schema.String.pipe(Schema.brand("RunId"));
+export type RunId = typeof RunId.Type;
+
+/** ジャンルパックの id（例: `fx-daily`）。 */
+export const PackId = Schema.String.pipe(Schema.brand("PackId"));
+export type PackId = typeof PackId.Type;
+
+/** ProduceEpisode Saga の run を表すキー: `{runId}#{attempt}`。 */
+export const SagaKey = Schema.String.pipe(Schema.brand("ProduceEpisodeKey"));
+export type SagaKey = typeof SagaKey.Type;
+
+export const runIdOf = (packId: PackId, tradingDate: string): RunId =>
+  RunId.make(`${packId}:${tradingDate}`);
+
+export const sagaKeyOf = (runId: RunId, attempt: number): SagaKey =>
+  SagaKey.make(`${runId}#${attempt}`);
+```
+
+`packages/core/domain/src/Episode/Stage.ts`:
+```ts
+import * as Schema from "effect/Schema";
+
+/** パイプラインのステージ（実行順）。 */
+export const STAGES = [
+  "collect",
+  "select",
+  "script",
+  "voice",
+  "resolveVisuals",
+  "render",
+  "package",
+  "publish",
+] as const;
+
+export const Stage = Schema.Literals(STAGES);
+export type Stage = typeof Stage.Type;
+
+/** `stage` より前のステージ。再開時に再利用してよい範囲。 */
+export const stagesBefore = (stage: Stage): ReadonlyArray<Stage> =>
+  STAGES.slice(0, STAGES.indexOf(stage));
+
+/** `stage` の次のステージ。最後なら null。 */
+export const nextStage = (stage: Stage): Stage | null => STAGES[STAGES.indexOf(stage) + 1] ?? null;
+```
+
+`packages/core/domain/src/Episode/Values.ts`:
+```ts
+import * as Schema from "effect/Schema";
+import { Stage } from "./Stage.ts";
+
+/** 対象期間。ISO-8601（UTC）の文字列。 */
+export const Window = Schema.Struct({ from: Schema.String, to: Schema.String });
+export type Window = typeof Window.Type;
+
+/**
+ * 成果物の名前から R2 キーへの対応。名前は run 内で一意にする
+ * （例: `collect.items` → `runs/fx-daily:2026-12-24/collect/items.json`）。
+ */
+export const ArtifactMap = Schema.Record(Schema.String, Schema.String);
+export type ArtifactMap = typeof ArtifactMap.Type;
+
+/** 完了したステージとその成果物。 */
+export const StageRecord = Schema.Struct({ stage: Stage, artifacts: ArtifactMap });
+export type StageRecord = typeof StageRecord.Type;
+
+/** 何が Episode を起動したか。 */
+export const Trigger = Schema.Literals(["cron", "manual"]);
+export type Trigger = typeof Trigger.Type;
+
+/** 長時間ジョブの結果。失敗も結果として返す。 */
+export const JobResult = Schema.Union([
+  Schema.TaggedStruct("Succeeded", { artifacts: ArtifactMap }),
+  Schema.TaggedStruct("Failed", { reason: Schema.String, transient: Schema.Boolean }),
+]);
+export type JobResult = typeof JobResult.Type;
+```
+
+`packages/core/domain/src/Episode/EpisodeSettings.ts`:
+```ts
+import * as Schema from "effect/Schema";
+
+/**
+ * パックから導いた、1本の Episode の進め方。RequestEpisode で受け取り、
+ * 以後のイベントにも必要な値を載せる（Policy は集約の状態を読めないため）。
+ */
+export const EpisodeSettings = Schema.Struct({
+  review: Schema.Struct({
+    gate: Schema.Boolean,
+    timeoutMinutes: Schema.Int,
+    onTimeout: Schema.Literals(["reject", "approve"]),
+    /** 差し戻しの最大回数。revision は 1 から始まり、最大で maxRevisions + 1 まで進む。 */
+    maxRevisions: Schema.Int,
+  }),
+  publishGate: Schema.Boolean,
+  render: Schema.Struct({ deadlineMinutes: Schema.Int, maxAttempts: Schema.Int }),
+});
+export type EpisodeSettings = typeof EpisodeSettings.Type;
+```
+
+- [ ] **Step 5: テストが通ることを確認**
+
+Run: `pnpm --filter @vf/domain test`
+Expected: PASS（4 tests）
+
+- [ ] **Step 6: コミット**
+
+```bash
+git add packages/core/domain pnpm-lock.yaml
+git commit -m "feat(domain): Episode の id・ステージ・値オブジェクトを追加"
+```
+
+---
+
+### Task 3: スケジュール計算（純粋ロジック）
+
+**Files:**
+- Create: `packages/core/domain/src/Schedule/zonedTime.ts`, `packages/core/domain/src/Schedule/planEpisodeStart.ts`
+- Test: `packages/core/domain/test/zonedTime.test.ts`, `packages/core/domain/test/planEpisodeStart.test.ts`
+
+Pack のスキーマ（Task 4）より先にスケジュール計算を作るため、`planEpisodeStart` は必要な項目だけを型として受け取る。
+
+- [ ] **Step 1: 失敗するテストを書く**
+
+`packages/core/domain/test/zonedTime.test.ts`:
+```ts
+import { describe, expect, it } from "@effect/vitest";
+import { localDateOf, zonedTimeToUtc } from "../src/Schedule/zonedTime.ts";
+
+const NY = "America/New_York";
+
+describe("zonedTimeToUtc", () => {
+  it("冬時間の NY 17:00 は UTC 22:00", () => {
+    expect(zonedTimeToUtc({ year: 2026, month: 12, day: 24 }, "17:00", NY).toISOString()).toBe(
+      "2026-12-24T22:00:00.000Z",
+    );
+  });
+
+  it("夏時間の NY 17:00 は UTC 21:00", () => {
+    expect(zonedTimeToUtc({ year: 2026, month: 7, day: 15 }, "17:00", NY).toISOString()).toBe(
+      "2026-07-15T21:00:00.000Z",
+    );
+  });
+
+  it("夏時間開始の翌日（2026-03-09）は UTC 21:00", () => {
+    expect(zonedTimeToUtc({ year: 2026, month: 3, day: 9 }, "17:00", NY).toISOString()).toBe(
+      "2026-03-09T21:00:00.000Z",
+    );
+  });
+});
+
+describe("localDateOf", () => {
+  it("UTC の時刻をそのタイムゾーンの暦日と ISO 曜日（1=月〜7=日）にする", () => {
+    // UTC 02:00 は NY では前日 21:00（冬時間）
+    expect(localDateOf(new Date("2026-12-25T02:00:00Z"), NY)).toEqual({
+      year: 2026,
+      month: 12,
+      day: 24,
+      weekday: 4,
+    });
+  });
+});
+```
+
+`packages/core/domain/test/planEpisodeStart.test.ts`:
+```ts
+import { describe, expect, it } from "@effect/vitest";
+import { PackId } from "../src/Episode/Episode.id.ts";
+import { planEpisodeStart, type StartRule } from "../src/Schedule/planEpisodeStart.ts";
+
+const rule: StartRule = {
+  packId: PackId.make("fx-daily"),
+  schedule: {
+    timeZone: "America/New_York",
+    time: "17:00",
+    weekdays: [1, 2, 3, 4, 5],
+    startAfterMinutes: 30,
+    maxDelayMinutes: 180,
+  },
+  window: { lookbackHours: 24 },
+};
+
+const at = (iso: string) => planEpisodeStart(new Date(iso), rule);
+
+describe("planEpisodeStart", () => {
+  it("冬時間: クローズ 22:00Z の30分後以降に、その取引日の Episode を開始する", () => {
+    expect(at("2026-12-24T22:40:00Z")).toEqual({
+      runId: "fx-daily:2026-12-24",
+      tradingDate: "2026-12-24",
+      window: { from: "2026-12-23T22:00:00.000Z", to: "2026-12-24T22:00:00.000Z" },
+    });
+  });
+
+  it("startAfter より前は開始しない", () => {
+    expect(at("2026-12-24T22:10:00Z")).toBeNull();
+  });
+
+  it("夏時間: クローズ 21:00Z を基準にする", () => {
+    expect(at("2026-07-15T21:30:00Z")?.window.to).toBe("2026-07-15T21:00:00.000Z");
+  });
+
+  it("夏時間開始の翌月曜もクローズ 21:00Z", () => {
+    expect(at("2026-03-09T21:30:00Z")?.tradingDate).toBe("2026-03-09");
+  });
+
+  it("土曜は直近の金曜クローズから maxDelay を過ぎているので開始しない", () => {
+    expect(at("2026-12-26T22:30:00Z")).toBeNull();
+  });
+
+  it("月曜のクローズ前は、金曜分を遅れて作らない", () => {
+    expect(at("2026-12-28T21:30:00Z")).toBeNull();
+  });
+});
+```
+
+- [ ] **Step 2: テストが失敗することを確認**
+
+Run: `pnpm --filter @vf/domain test`
+Expected: FAIL（`../src/Schedule/zonedTime.ts` が見つからない）
+
+- [ ] **Step 3: 実装**
+
+`packages/core/domain/src/Schedule/zonedTime.ts`:
+```ts
+/** 暦日（タイムゾーン内）。month は 1〜12。 */
+export interface LocalDate {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+}
+
+const formatterCache = new Map<string, Intl.DateTimeFormat>();
+
+const formatter = (timeZone: string): Intl.DateTimeFormat => {
+  const cached = formatterCache.get(timeZone);
+  if (cached) return cached;
+  const created = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  formatterCache.set(timeZone, created);
+  return created;
+};
+
+const partsOf = (instant: Date, timeZone: string) => {
+  const parts = formatter(timeZone).formatToParts(instant);
+  const get = (type: Intl.DateTimeFormatPartTypes) =>
+    Number(parts.find((part) => part.type === type)?.value);
+  return {
+    year: get("year"),
+    month: get("month"),
+    day: get("day"),
+    hour: get("hour"),
+    minute: get("minute"),
+    second: get("second"),
+  };
+};
+
+/** その瞬間における、タイムゾーンの UTC からのずれ（ミリ秒）。 */
+const offsetMs = (instant: Date, timeZone: string): number => {
+  const p = partsOf(instant, timeZone);
+  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  return asUtc - Math.floor(instant.getTime() / 1000) * 1000;
+};
+
+/** タイムゾーン内の暦日と時刻 `HH:mm` を、UTC の瞬間にする（夏時間の切り替えを考慮）。 */
+export const zonedTimeToUtc = (date: LocalDate, time: string, timeZone: string): Date => {
+  const [hour, minute] = time.split(":").map(Number) as [number, number];
+  const guess = Date.UTC(date.year, date.month - 1, date.day, hour, minute);
+  const first = offsetMs(new Date(guess), timeZone);
+  const candidate = guess - first;
+  const second = offsetMs(new Date(candidate), timeZone);
+  return new Date(second === first ? candidate : guess - second);
+};
+
+/** UTC の瞬間を、タイムゾーン内の暦日と ISO 曜日（1=月〜7=日）にする。 */
+export const localDateOf = (
+  instant: Date,
+  timeZone: string,
+): LocalDate & { readonly weekday: number } => {
+  const p = partsOf(instant, timeZone);
+  const utcDay = new Date(Date.UTC(p.year, p.month - 1, p.day)).getUTCDay();
+  return { year: p.year, month: p.month, day: p.day, weekday: utcDay === 0 ? 7 : utcDay };
+};
+
+/** 暦日を `days` 日ずらす（タイムゾーンに依存しない暦の計算）。 */
+export const addDays = (date: LocalDate, days: number): LocalDate & { readonly weekday: number } => {
+  const shifted = new Date(Date.UTC(date.year, date.month - 1, date.day + days));
+  const utcDay = shifted.getUTCDay();
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    day: shifted.getUTCDate(),
+    weekday: utcDay === 0 ? 7 : utcDay,
+  };
+};
+
+export const formatLocalDate = (date: LocalDate): string =>
+  `${date.year}-${String(date.month).padStart(2, "0")}-${String(date.day).padStart(2, "0")}`;
+```
+
+`packages/core/domain/src/Schedule/planEpisodeStart.ts`:
+```ts
+import { type PackId, type RunId, runIdOf } from "../Episode/Episode.id.ts";
+import type { Window } from "../Episode/Values.ts";
+import { addDays, formatLocalDate, localDateOf, zonedTimeToUtc } from "./zonedTime.ts";
+
+/** 「いつのセッション終了を基準に、いつ始めるか」。ジャンルに依存しない。 */
+export interface SessionSchedule {
+  readonly timeZone: string;
+  /** セッション終了の現地時刻 `HH:mm`。 */
+  readonly time: string;
+  /** 対象の ISO 曜日（1=月〜7=日）。 */
+  readonly weekdays: ReadonlyArray<number>;
+  /** 終了からこの分数が過ぎたら開始する。 */
+  readonly startAfterMinutes: number;
+  /** 終了からこの分数を過ぎたら、その回は作らない（遅れた古い回を作らないため）。 */
+  readonly maxDelayMinutes: number;
+}
+
+export interface StartRule {
+  readonly packId: PackId;
+  readonly schedule: SessionSchedule;
+  readonly window: { readonly lookbackHours: number };
+}
+
+export interface PlannedStart {
+  readonly runId: RunId;
+  readonly tradingDate: string;
+  readonly window: Window;
+}
+
+const MINUTE = 60_000;
+
+/** `now` 以前で最も新しいセッション終了。7日以内に無ければ null。 */
+export const latestSessionClose = (
+  now: Date,
+  schedule: SessionSchedule,
+): { readonly tradingDate: string; readonly closeAt: Date } | null => {
+  const today = localDateOf(now, schedule.timeZone);
+  for (let back = 0; back <= 7; back++) {
+    const date = addDays(today, -back);
+    if (!schedule.weekdays.includes(date.weekday)) continue;
+    const closeAt = zonedTimeToUtc(date, schedule.time, schedule.timeZone);
+    if (closeAt.getTime() <= now.getTime()) {
+      return { tradingDate: formatLocalDate(date), closeAt };
+    }
+  }
+  return null;
+};
+
+/** 今この瞬間に開始すべき Episode。無ければ null。重複の排除は RequestEpisode の AlreadyRequested に任せる。 */
+export const planEpisodeStart = (now: Date, rule: StartRule): PlannedStart | null => {
+  const close = latestSessionClose(now, rule.schedule);
+  if (close === null) return null;
+  const elapsed = now.getTime() - close.closeAt.getTime();
+  if (elapsed < rule.schedule.startAfterMinutes * MINUTE) return null;
+  if (elapsed > rule.schedule.maxDelayMinutes * MINUTE) return null;
+  const from = new Date(close.closeAt.getTime() - rule.window.lookbackHours * 60 * MINUTE);
+  return {
+    runId: runIdOf(rule.packId, close.tradingDate),
+    tradingDate: close.tradingDate,
+    window: { from: from.toISOString(), to: close.closeAt.toISOString() },
+  };
+};
+```
+
+- [ ] **Step 4: テストが通ることを確認**
+
+Run: `pnpm --filter @vf/domain test`
+Expected: PASS（zonedTime 4件、planEpisodeStart 6件を含む）
+
+- [ ] **Step 5: コミット**
+
+```bash
+git add packages/core/domain/src/Schedule packages/core/domain/test/zonedTime.test.ts packages/core/domain/test/planEpisodeStart.test.ts
+git commit -m "feat(domain): セッション終了基準の開始判定を追加（夏時間対応）"
+```
+
+---
+
+### Task 4: ジャンルパックのスキーマ
+
+**Files:**
+- Create: `packages/core/domain/src/Pack/GenrePack.ts`
+- Test: `packages/core/domain/test/GenrePack.test.ts`
+
+この段階では、コアが使う項目だけを定義する。sources / signals / visuals / persona はサブプロジェクト2以降で追加する。
+
+- [ ] **Step 1: 失敗するテストを書く**
+
+`packages/core/domain/test/GenrePack.test.ts`:
+```ts
+import { describe, expect, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
+import { GenrePack } from "../src/Pack/GenrePack.ts";
+
+const valid = {
+  id: "fx-daily",
+  locale: "ja-JP",
+  schedule: {
+    timeZone: "America/New_York",
+    time: "17:00",
+    weekdays: [1, 2, 3, 4, 5],
+    startAfterMinutes: 30,
+    maxDelayMinutes: 180,
+  },
+  window: { lookbackHours: 24 },
+  topicCount: 3,
+  settings: {
+    review: { gate: true, timeoutMinutes: 120, onTimeout: "reject", maxRevisions: 3 },
+    publishGate: false,
+    render: { deadlineMinutes: 60, maxAttempts: 2 },
+  },
+};
+
+describe("GenrePack", () => {
+  it("正しいマニフェストを受け入れる", () => {
+    expect(Schema.decodeUnknownSync(GenrePack)(valid).id).toBe("fx-daily");
+  });
+
+  it("時刻が HH:mm でなければ拒否する", () => {
+    expect(() =>
+      Schema.decodeUnknownSync(GenrePack)({ ...valid, schedule: { ...valid.schedule, time: "5pm" } }),
+    ).toThrow();
+  });
+
+  it("曜日が 1〜7 の外なら拒否する", () => {
+    expect(() =>
+      Schema.decodeUnknownSync(GenrePack)({ ...valid, schedule: { ...valid.schedule, weekdays: [0] } }),
+    ).toThrow();
+  });
+});
+```
+
+- [ ] **Step 2: テストが失敗することを確認**
+
+Run: `pnpm --filter @vf/domain test`
+Expected: FAIL（`../src/Pack/GenrePack.ts` が見つからない）
+
+- [ ] **Step 3: 実装**
+
+`packages/core/domain/src/Pack/GenrePack.ts`:
+```ts
+import * as Schema from "effect/Schema";
+import { PackId } from "../Episode/Episode.id.ts";
+import { EpisodeSettings } from "../Episode/EpisodeSettings.ts";
+
+const HourMinute = Schema.String.check(Schema.isPattern(/^([01]\d|2[0-3]):[0-5]\d$/));
+const IsoWeekday = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 7 }));
+
+/** ジャンルパック（コアが使う項目）。プラグイン部分はサブプロジェクト2以降で追加する。 */
+export const GenrePack = Schema.Struct({
+  id: PackId,
+  locale: Schema.String,
+  schedule: Schema.Struct({
+    timeZone: Schema.String,
+    time: HourMinute,
+    weekdays: Schema.Array(IsoWeekday),
+    startAfterMinutes: Schema.Int,
+    maxDelayMinutes: Schema.Int,
+  }),
+  window: Schema.Struct({ lookbackHours: Schema.Int }),
+  topicCount: Schema.Int,
+  settings: EpisodeSettings,
+});
+export type GenrePack = typeof GenrePack.Type;
+```
+
+注: effect 4.2 で `Schema.check` / `Schema.isPattern` / `Schema.isBetween` の名前が違う場合は、`node_modules/effect/dist/Schema.d.ts` を `isPattern` と `isBetween` で検索し、同じ意味のフィルタに置き換える。
+
+- [ ] **Step 4: テストが通ることを確認**
+
+Run: `pnpm --filter @vf/domain test`
+Expected: PASS
+
+- [ ] **Step 5: コミット**
+
+```bash
+git add packages/core/domain/src/Pack packages/core/domain/test/GenrePack.test.ts
+git commit -m "feat(domain): ジャンルパックのスキーマ（コア項目）を追加"
+```
+
+---
+
+### Task 5: Episode の状態・イベント・コマンド・集約
+
+**Files:**
+- Create: `packages/core/domain/src/Episode/EpisodeState.ts`, `SharedEvents.ts`, `NotAwaitingReview.rejection.ts`, `StaleRevision.rejection.ts`
+- Create: コマンドファイル 15 個（下記）
+- Create: `packages/core/domain/src/Episode/Episode.aggregate.ts`
+
+集約は Story で検証する（Task 7 以降）。ここではコンパイルが通るところまで作り、Task 6 のモデル定義テストで検証する。
+
+- [ ] **Step 1: 状態と共有の型を作成**
+
+`packages/core/domain/src/Episode/EpisodeState.ts`:
+```ts
+import * as Schema from "effect/Schema";
+import { PackId } from "./Episode.id.ts";
+import { EpisodeSettings } from "./EpisodeSettings.ts";
+import { Stage } from "./Stage.ts";
+import { ArtifactMap, StageRecord, Window } from "./Values.ts";
+
+export const RunningJob = Schema.Struct({ job: Schema.String, jobAttempt: Schema.Int });
+
+const Progress = {
+  packId: PackId,
+  window: Window,
+  settings: EpisodeSettings,
+  attempt: Schema.Int,
+  revision: Schema.Int,
+  completed: Schema.Array(StageRecord),
+  job: Schema.NullOr(RunningJob),
+};
+
+export const EpisodeState = Schema.Union([
+  Schema.TaggedStruct("New", {}),
+  Schema.TaggedStruct("InProgress", { ...Progress, stage: Stage }),
+  Schema.TaggedStruct("AwaitingReview", { ...Progress, candidate: ArtifactMap }),
+  Schema.TaggedStruct("AwaitingPublish", Progress),
+  Schema.TaggedStruct("Published", { attempt: Schema.Int, videoIds: Schema.Array(Schema.String) }),
+  Schema.TaggedStruct("Rejected", { attempt: Schema.Int, reason: Schema.String, by: Schema.String }),
+  Schema.TaggedStruct("Failed", { ...Progress, stage: Stage, reason: Schema.String }),
+]);
+export type EpisodeState = typeof EpisodeState.Type;
+
+export type Active = Extract<EpisodeState, { _tag: "InProgress" | "AwaitingReview" | "AwaitingPublish" }>;
+export type Failed = Extract<EpisodeState, { _tag: "Failed" }>;
+
+export const isActive = (state: EpisodeState): state is Active =>
+  state._tag === "InProgress" || state._tag === "AwaitingReview" || state._tag === "AwaitingPublish";
+
+/** 状態の種類をまたいで引き継ぐ進捗。 */
+export const progressOf = (state: Active | Failed) => ({
+  packId: state.packId,
+  window: state.window,
+  settings: state.settings,
+  attempt: state.attempt,
+  revision: state.revision,
+  completed: state.completed,
+  job: state.job,
+});
+```
+
+`packages/core/domain/src/Episode/SharedEvents.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { JobResult } from "./Values.ts";
+
+/** 台本が承認された（運用者、またはタイムアウト時の自動承認）。 */
+export class ScriptApproved extends Domain.Event("ScriptApproved", {
+  attempt: Schema.Int,
+  revision: Schema.Int,
+  by: Schema.String,
+}) {}
+
+/** Episode が却下された（運用者、またはレビューのタイムアウト）。 */
+export class EpisodeRejected extends Domain.Event("EpisodeRejected", {
+  attempt: Schema.Int,
+  reason: Schema.String,
+  by: Schema.String,
+}) {}
+
+/** 長時間ジョブが終わった（コールバック、または期限切れ）。 */
+export class JobFinished extends Domain.Event("JobFinished", {
+  attempt: Schema.Int,
+  job: Schema.String,
+  jobAttempt: Schema.Int,
+  result: JobResult,
+}) {}
+```
+
+`packages/core/domain/src/Episode/NotAwaitingReview.rejection.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+
+/** 台本のレビュー待ちではない。 */
+export class NotAwaitingReview extends Domain.Rejection("NotAwaitingReview") {}
+```
+
+`packages/core/domain/src/Episode/StaleRevision.rejection.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+
+/** 古い revision への操作。現在の revision を返す。 */
+export class StaleRevision extends Domain.Rejection("StaleRevision", { current: Schema.Int }) {}
+```
+
+- [ ] **Step 2: コマンドを作成（1ファイル = コマンド + そのイベント + そのコマンドだけの拒否）**
+
+`packages/core/domain/src/Episode/RequestEpisode.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import { PackId, RunId } from "./Episode.id.ts";
+import { EpisodeSettings } from "./EpisodeSettings.ts";
+import { Trigger, Window } from "./Values.ts";
+
+export class AlreadyRequested extends Domain.Rejection("AlreadyRequested") {}
+
+export class EpisodeRequested extends Domain.Event("EpisodeRequested", {
+  packId: PackId,
+  window: Window,
+  settings: EpisodeSettings,
+  trigger: Trigger,
+}) {}
+
+export class RequestEpisode extends Domain.Command(
+  "RequestEpisode",
+  {
+    input: { runId: RunId, packId: PackId, window: Window, settings: EpisodeSettings, trigger: Trigger },
+    events: [EpisodeRequested],
+    rejects: [AlreadyRequested],
+  },
+  { description: "Episode を開始する。同じ runId は1度だけ受け付ける。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/RecordStageCompleted.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+import { Stage } from "./Stage.ts";
+import { ArtifactMap } from "./Values.ts";
+
+export class StageCompleted extends Domain.Event("StageCompleted", {
+  attempt: Schema.Int,
+  stage: Stage,
+  artifacts: ArtifactMap,
+}) {}
+
+export class RecordStageCompleted extends Domain.Command(
+  "RecordStageCompleted",
+  {
+    input: { runId: RunId, attempt: Schema.Int, stage: Stage, artifacts: ArtifactMap },
+    events: [StageCompleted],
+  },
+  { description: "Saga がステージの完了と成果物を記録する。状態が合わなければ何もしない。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/SubmitForReview.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+import { ArtifactMap } from "./Values.ts";
+
+export class ScriptSubmittedForReview extends Domain.Event("ScriptSubmittedForReview", {
+  attempt: Schema.Int,
+  revision: Schema.Int,
+  candidate: ArtifactMap,
+  timeoutMinutes: Schema.Int,
+}) {}
+
+export class SubmitForReview extends Domain.Command(
+  "SubmitForReview",
+  {
+    input: { runId: RunId, attempt: Schema.Int, revision: Schema.Int, candidate: ArtifactMap },
+    events: [ScriptSubmittedForReview],
+  },
+  { description: "Saga が台本の候補をレビューに出す。状態が合わなければ何もしない。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/ApproveScript.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+import { NotAwaitingReview } from "./NotAwaitingReview.rejection.ts";
+import { ScriptApproved } from "./SharedEvents.ts";
+import { StaleRevision } from "./StaleRevision.rejection.ts";
+
+export class ApproveScript extends Domain.Command(
+  "ApproveScript",
+  {
+    input: { runId: RunId, revision: Schema.Int, by: Schema.String },
+    events: [ScriptApproved],
+    rejects: [NotAwaitingReview, StaleRevision],
+  },
+  { description: "運用者が現在の revision の台本を承認する。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/RequestRevision.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+import { NotAwaitingReview } from "./NotAwaitingReview.rejection.ts";
+import { StaleRevision } from "./StaleRevision.rejection.ts";
+
+export class RevisionLimitReached extends Domain.Rejection("RevisionLimitReached", {
+  maxRevisions: Schema.Int,
+}) {}
+
+export class RevisionRequested extends Domain.Event("RevisionRequested", {
+  attempt: Schema.Int,
+  revision: Schema.Int,
+  comment: Schema.String,
+  by: Schema.String,
+}) {}
+
+export class RequestRevision extends Domain.Command(
+  "RequestRevision",
+  {
+    input: { runId: RunId, revision: Schema.Int, comment: Schema.String, by: Schema.String },
+    events: [RevisionRequested],
+    rejects: [NotAwaitingReview, StaleRevision, RevisionLimitReached],
+  },
+  { description: "運用者がコメント付きで台本を差し戻す。同じ Saga の中で Script だけをやり直す。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/RejectEpisode.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+import { EpisodeRejected } from "./SharedEvents.ts";
+
+export class NotRequested extends Domain.Rejection("NotRequested") {}
+
+/** 公開済み・却下済みの Episode は変更できない。 */
+export class AlreadyTerminal extends Domain.Rejection("AlreadyTerminal") {}
+
+export class RejectEpisode extends Domain.Command(
+  "RejectEpisode",
+  {
+    input: { runId: RunId, reason: Schema.String, by: Schema.String },
+    events: [EpisodeRejected],
+    rejects: [NotRequested, AlreadyTerminal],
+  },
+  { description: "運用者が Episode を却下する。進行中の Saga は中断される。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/ExpireReview.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+import { EpisodeRejected, ScriptApproved } from "./SharedEvents.ts";
+
+export class ExpireReview extends Domain.Command(
+  "ExpireReview",
+  {
+    input: { runId: RunId, revision: Schema.Int },
+    events: [EpisodeRejected, ScriptApproved],
+  },
+  { description: "レビューの期限。まだその revision を待っていれば onTimeout に従う。予約して使うので拒否しない。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/StartJob.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+
+export class JobStarted extends Domain.Event("JobStarted", {
+  attempt: Schema.Int,
+  job: Schema.String,
+  jobAttempt: Schema.Int,
+  deadlineMinutes: Schema.Int,
+}) {}
+
+export class StartJob extends Domain.Command(
+  "StartJob",
+  {
+    input: { runId: RunId, attempt: Schema.Int, job: Schema.String, jobAttempt: Schema.Int },
+    events: [JobStarted],
+  },
+  { description: "Saga が長時間ジョブの起動を記録する。期限は Policy が予約する。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/RecordJobResult.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+import { JobFinished } from "./SharedEvents.ts";
+import { JobResult } from "./Values.ts";
+
+export class RecordJobResult extends Domain.Command(
+  "RecordJobResult",
+  {
+    input: {
+      runId: RunId,
+      attempt: Schema.Int,
+      job: Schema.String,
+      jobAttempt: Schema.Int,
+      result: JobResult,
+    },
+    events: [JobFinished],
+  },
+  { description: "ジョブのコールバックが結果を記録する。実行中のジョブと一致しない古い結果は無視する。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/ExpireJob.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+import { JobFinished } from "./SharedEvents.ts";
+
+export class ExpireJob extends Domain.Command(
+  "ExpireJob",
+  {
+    input: { runId: RunId, attempt: Schema.Int, job: Schema.String, jobAttempt: Schema.Int },
+    events: [JobFinished],
+  },
+  { description: "ジョブの期限。まだ実行中なら一時的失敗として終わらせる。予約して使うので拒否しない。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/SubmitForPublish.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+
+export class PublishApprovalRequested extends Domain.Event("PublishApprovalRequested", {
+  attempt: Schema.Int,
+}) {}
+
+export class SubmitForPublish extends Domain.Command(
+  "SubmitForPublish",
+  { input: { runId: RunId, attempt: Schema.Int }, events: [PublishApprovalRequested] },
+  { description: "Saga が公開の承認を求める（PublishGate が有効なとき）。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/ApprovePublish.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+
+export class NotAwaitingPublish extends Domain.Rejection("NotAwaitingPublish") {}
+
+export class PublishApproved extends Domain.Event("PublishApproved", {
+  attempt: Schema.Int,
+  by: Schema.String,
+}) {}
+
+export class ApprovePublish extends Domain.Command(
+  "ApprovePublish",
+  {
+    input: { runId: RunId, by: Schema.String },
+    events: [PublishApproved],
+    rejects: [NotAwaitingPublish],
+  },
+  { description: "運用者が公開を承認する。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/RecordPublished.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+
+export class EpisodePublished extends Domain.Event("EpisodePublished", {
+  attempt: Schema.Int,
+  videoIds: Schema.Array(Schema.String),
+}) {}
+
+export class RecordPublished extends Domain.Command(
+  "RecordPublished",
+  {
+    input: { runId: RunId, attempt: Schema.Int, videoIds: Schema.Array(Schema.String) },
+    events: [EpisodePublished],
+  },
+  { description: "Saga が公開済みの videoId を記録する。公開済みなら何もしない（二重公開の防止）。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/MarkFailed.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+import { Stage } from "./Stage.ts";
+
+export class EpisodeFailed extends Domain.Event("EpisodeFailed", {
+  attempt: Schema.Int,
+  stage: Stage,
+  reason: Schema.String,
+}) {}
+
+export class MarkFailed extends Domain.Command(
+  "MarkFailed",
+  {
+    input: { runId: RunId, attempt: Schema.Int, stage: Stage, reason: Schema.String },
+    events: [EpisodeFailed],
+  },
+  { description: "Saga が失敗を記録する。終端状態や別の試行なら何もしない。" },
+) {}
+```
+
+`packages/core/domain/src/Episode/RetryEpisode.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { PackId, RunId } from "./Episode.id.ts";
+import { EpisodeSettings } from "./EpisodeSettings.ts";
+import { Stage } from "./Stage.ts";
+import { StageRecord, Window } from "./Values.ts";
+
+export class NotFailed extends Domain.Rejection("NotFailed") {}
+
+export class EpisodeRetried extends Domain.Event("EpisodeRetried", {
+  attempt: Schema.Int,
+  packId: PackId,
+  window: Window,
+  settings: EpisodeSettings,
+  revision: Schema.Int,
+  resumeFrom: Stage,
+  /** 再利用するステージ（resumeFrom より前に完了していたもの）。 */
+  completed: Schema.Array(StageRecord),
+}) {}
+
+export class RetryEpisode extends Domain.Command(
+  "RetryEpisode",
+  {
+    input: { runId: RunId, fromStage: Schema.NullOr(Stage) },
+    events: [EpisodeRetried],
+    rejects: [NotFailed],
+  },
+  { description: "失敗した Episode を再開する。fromStage が null なら失敗したステージから。" },
+) {}
+```
+
+- [ ] **Step 3: 集約を作成**
+
+`packages/core/domain/src/Episode/Episode.aggregate.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import { ApproveScript } from "./ApproveScript.command.ts";
+import { ApprovePublish, NotAwaitingPublish, PublishApproved } from "./ApprovePublish.command.ts";
+import { RunId } from "./Episode.id.ts";
+import { EpisodeState, isActive, progressOf } from "./EpisodeState.ts";
+import { ExpireJob } from "./ExpireJob.command.ts";
+import { ExpireReview } from "./ExpireReview.command.ts";
+import { EpisodeFailed, MarkFailed } from "./MarkFailed.command.ts";
+import { NotAwaitingReview } from "./NotAwaitingReview.rejection.ts";
+import { RecordJobResult } from "./RecordJobResult.command.ts";
+import { EpisodePublished, RecordPublished } from "./RecordPublished.command.ts";
+import { RecordStageCompleted, StageCompleted } from "./RecordStageCompleted.command.ts";
+import { AlreadyTerminal, NotRequested, RejectEpisode } from "./RejectEpisode.command.ts";
+import { AlreadyRequested, EpisodeRequested, RequestEpisode } from "./RequestEpisode.command.ts";
+import {
+  RequestRevision,
+  RevisionLimitReached,
+  RevisionRequested,
+} from "./RequestRevision.command.ts";
+import { EpisodeRetried, NotFailed, RetryEpisode } from "./RetryEpisode.command.ts";
+import { EpisodeRejected, JobFinished, ScriptApproved } from "./SharedEvents.ts";
+import { nextStage, stagesBefore } from "./Stage.ts";
+import { StaleRevision } from "./StaleRevision.rejection.ts";
+import { JobStarted, StartJob } from "./StartJob.command.ts";
+import { PublishApprovalRequested, SubmitForPublish } from "./SubmitForPublish.command.ts";
+import { ScriptSubmittedForReview, SubmitForReview } from "./SubmitForReview.command.ts";
+
+const runningJobMatches = (
+  state: EpisodeState,
+  cmd: { readonly attempt: number; readonly job: string; readonly jobAttempt: number },
+) =>
+  state._tag === "InProgress" &&
+  state.attempt === cmd.attempt &&
+  state.job !== null &&
+  state.job.job === cmd.job &&
+  state.job.jobAttempt === cmd.jobAttempt;
+
+/**
+ * 1本の動画制作。ProduceEpisode Saga の進捗台帳であり、レビュー・ジョブ・公開を
+ * めぐる競合（承認とタイムアウト、コールバックと期限切れ）をここで1つに決める。
+ */
+export class Episode extends Domain.Aggregate("Episode", {
+  id: RunId,
+  state: EpisodeState,
+  initial: { _tag: "New" },
+  invariants: {
+    RevisionWithinLimit: (s) =>
+      s._tag === "New" ||
+      s._tag === "Published" ||
+      s._tag === "Rejected" ||
+      s.revision <= s.settings.review.maxRevisions + 1,
+  },
+  transitions: {
+    PublishedStaysPublished: ({ before, after }) =>
+      before._tag !== "Published" || after._tag === "Published",
+    RejectedStaysRejected: ({ before, after }) =>
+      before._tag !== "Rejected" || after._tag === "Rejected",
+    FailedLeavesOnlyByRetryOrReject: ({ before, after, command }) =>
+      before._tag !== "Failed" ||
+      after._tag === "Failed" ||
+      command._tag === "RetryEpisode" ||
+      command._tag === "RejectEpisode",
+  },
+  commands: [
+    RequestEpisode,
+    RecordStageCompleted,
+    SubmitForReview,
+    ApproveScript,
+    RequestRevision,
+    RejectEpisode,
+    ExpireReview,
+    StartJob,
+    RecordJobResult,
+    ExpireJob,
+    SubmitForPublish,
+    ApprovePublish,
+    RecordPublished,
+    MarkFailed,
+    RetryEpisode,
+  ],
+  keyOf: (command) => command.runId,
+  decide: {
+    RequestEpisode: (s, cmd) =>
+      s._tag !== "New"
+        ? new AlreadyRequested()
+        : [
+            new EpisodeRequested({
+              packId: cmd.packId,
+              window: cmd.window,
+              settings: cmd.settings,
+              trigger: cmd.trigger,
+            }),
+          ],
+    RecordStageCompleted: (s, cmd) =>
+      s._tag === "InProgress" &&
+      s.attempt === cmd.attempt &&
+      !s.completed.some((record) => record.stage === cmd.stage)
+        ? [new StageCompleted({ attempt: cmd.attempt, stage: cmd.stage, artifacts: cmd.artifacts })]
+        : [],
+    SubmitForReview: (s, cmd) =>
+      s._tag === "InProgress" && s.attempt === cmd.attempt && s.revision === cmd.revision
+        ? [
+            new ScriptSubmittedForReview({
+              attempt: s.attempt,
+              revision: s.revision,
+              candidate: cmd.candidate,
+              timeoutMinutes: s.settings.review.timeoutMinutes,
+            }),
+          ]
+        : [],
+    ApproveScript: (s, cmd) => {
+      if (s._tag !== "AwaitingReview") return new NotAwaitingReview();
+      if (s.revision !== cmd.revision) return new StaleRevision({ current: s.revision });
+      return [new ScriptApproved({ attempt: s.attempt, revision: s.revision, by: cmd.by })];
+    },
+    RequestRevision: (s, cmd) => {
+      if (s._tag !== "AwaitingReview") return new NotAwaitingReview();
+      if (s.revision !== cmd.revision) return new StaleRevision({ current: s.revision });
+      if (s.revision > s.settings.review.maxRevisions) {
+        return new RevisionLimitReached({ maxRevisions: s.settings.review.maxRevisions });
+      }
+      return [
+        new RevisionRequested({
+          attempt: s.attempt,
+          revision: s.revision,
+          comment: cmd.comment,
+          by: cmd.by,
+        }),
+      ];
+    },
+    RejectEpisode: (s, cmd) => {
+      if (s._tag === "New") return new NotRequested();
+      if (s._tag === "Published" || s._tag === "Rejected") return new AlreadyTerminal();
+      return [new EpisodeRejected({ attempt: s.attempt, reason: cmd.reason, by: cmd.by })];
+    },
+    ExpireReview: (s, cmd) => {
+      if (s._tag !== "AwaitingReview" || s.revision !== cmd.revision) return [];
+      return s.settings.review.onTimeout === "reject"
+        ? [new EpisodeRejected({ attempt: s.attempt, reason: "review timed out", by: "timeout" })]
+        : [new ScriptApproved({ attempt: s.attempt, revision: s.revision, by: "timeout" })];
+    },
+    StartJob: (s, cmd) =>
+      s._tag === "InProgress" && s.attempt === cmd.attempt
+        ? [
+            new JobStarted({
+              attempt: s.attempt,
+              job: cmd.job,
+              jobAttempt: cmd.jobAttempt,
+              deadlineMinutes: s.settings.render.deadlineMinutes,
+            }),
+          ]
+        : [],
+    RecordJobResult: (s, cmd) =>
+      runningJobMatches(s, cmd)
+        ? [
+            new JobFinished({
+              attempt: cmd.attempt,
+              job: cmd.job,
+              jobAttempt: cmd.jobAttempt,
+              result: cmd.result,
+            }),
+          ]
+        : [],
+    ExpireJob: (s, cmd) =>
+      runningJobMatches(s, cmd)
+        ? [
+            new JobFinished({
+              attempt: cmd.attempt,
+              job: cmd.job,
+              jobAttempt: cmd.jobAttempt,
+              result: { _tag: "Failed", reason: "deadline exceeded", transient: true },
+            }),
+          ]
+        : [],
+    SubmitForPublish: (s, cmd) =>
+      s._tag === "InProgress" && s.attempt === cmd.attempt
+        ? [new PublishApprovalRequested({ attempt: s.attempt })]
+        : [],
+    ApprovePublish: (s, cmd) =>
+      s._tag !== "AwaitingPublish"
+        ? new NotAwaitingPublish()
+        : [new PublishApproved({ attempt: s.attempt, by: cmd.by })],
+    RecordPublished: (s, cmd) =>
+      s._tag === "InProgress" && s.attempt === cmd.attempt
+        ? [new EpisodePublished({ attempt: cmd.attempt, videoIds: cmd.videoIds })]
+        : [],
+    MarkFailed: (s, cmd) =>
+      isActive(s) && s.attempt === cmd.attempt
+        ? [new EpisodeFailed({ attempt: cmd.attempt, stage: cmd.stage, reason: cmd.reason })]
+        : [],
+    RetryEpisode: (s, cmd) => {
+      if (s._tag !== "Failed") return new NotFailed();
+      const resumeFrom = cmd.fromStage ?? s.stage;
+      const reusable = new Set(stagesBefore(resumeFrom));
+      return [
+        new EpisodeRetried({
+          attempt: s.attempt + 1,
+          packId: s.packId,
+          window: s.window,
+          settings: s.settings,
+          revision: s.revision,
+          resumeFrom,
+          completed: s.completed.filter((record) => reusable.has(record.stage)),
+        }),
+      ];
+    },
+  },
+  evolve: {
+    EpisodeRequested: (_, e) => ({
+      _tag: "InProgress" as const,
+      packId: e.packId,
+      window: e.window,
+      settings: e.settings,
+      attempt: 1,
+      revision: 1,
+      completed: [],
+      job: null,
+      stage: "collect" as const,
+    }),
+    StageCompleted: (s, e) =>
+      s._tag === "InProgress"
+        ? {
+            ...s,
+            completed: [...s.completed, { stage: e.stage, artifacts: e.artifacts }],
+            stage: nextStage(e.stage) ?? e.stage,
+          }
+        : s,
+    ScriptSubmittedForReview: (s, e) =>
+      s._tag === "InProgress"
+        ? { ...progressOf(s), _tag: "AwaitingReview" as const, candidate: e.candidate }
+        : s,
+    ScriptApproved: (s) =>
+      s._tag === "AwaitingReview"
+        ? { ...progressOf(s), _tag: "InProgress" as const, stage: "script" as const }
+        : s,
+    RevisionRequested: (s) =>
+      s._tag === "AwaitingReview"
+        ? {
+            ...progressOf(s),
+            _tag: "InProgress" as const,
+            stage: "script" as const,
+            revision: s.revision + 1,
+          }
+        : s,
+    EpisodeRejected: (_, e) => ({
+      _tag: "Rejected" as const,
+      attempt: e.attempt,
+      reason: e.reason,
+      by: e.by,
+    }),
+    JobStarted: (s, e) =>
+      s._tag === "InProgress" ? { ...s, job: { job: e.job, jobAttempt: e.jobAttempt } } : s,
+    JobFinished: (s) => (s._tag === "InProgress" ? { ...s, job: null } : s),
+    PublishApprovalRequested: (s) =>
+      s._tag === "InProgress" ? { ...progressOf(s), _tag: "AwaitingPublish" as const } : s,
+    PublishApproved: (s) =>
+      s._tag === "AwaitingPublish"
+        ? { ...progressOf(s), _tag: "InProgress" as const, stage: "publish" as const }
+        : s,
+    EpisodePublished: (_, e) => ({
+      _tag: "Published" as const,
+      attempt: e.attempt,
+      videoIds: e.videoIds,
+    }),
+    EpisodeFailed: (s, e) =>
+      isActive(s)
+        ? { ...progressOf(s), _tag: "Failed" as const, stage: e.stage, reason: e.reason, job: null }
+        : s,
+    EpisodeRetried: (_, e) => ({
+      _tag: "InProgress" as const,
+      packId: e.packId,
+      window: e.window,
+      settings: e.settings,
+      attempt: e.attempt,
+      revision: e.revision,
+      completed: e.completed,
+      job: null,
+      stage: e.resumeFrom,
+    }),
+  },
+}) {}
+```
+
+- [ ] **Step 4: 型チェック**
+
+Run: `pnpm typecheck`
+Expected: エラーなし。`decide` の戻り値型や `evolve` の状態型が合わない場合は、`examples/cloudflare-domain/packages/domain/src/Transfer/Transfer.aggregate.ts` の書き方に合わせて修正する（`as const` の付け忘れが典型的な原因）。
+
+- [ ] **Step 5: コミット**
+
+```bash
+git add packages/core/domain/src/Episode
+git commit -m "feat(domain): Episode 集約とコマンド・イベントを追加"
+```
+
+---
+
+### Task 6: ポート（外部システム・通知）とモデル定義
+
+**Files:**
+- Create: `packages/core/domain/src/Production/StageFailure.rejection.ts`, `Newsroom.external.ts`, `Studio.external.ts`, `Channel.external.ts`, `Notifier.ts`
+- Create: `packages/core/domain/src/VideoFactory.model.ts`（Saga と Policy は Task 7 で追加する）
+- Test: `packages/core/domain/test/Model.test.ts`
+
+- [ ] **Step 1: 失敗するテストを書く**
+
+`packages/core/domain/test/Model.test.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import { it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { memoryNotifier } from "../src/Production/Notifier.ts";
+import { VideoFactory, VideoFactoryHandlers } from "../src/VideoFactory.model.ts";
+
+it.effect("モデルの定義に問題がない", () =>
+  Layer.build(
+    VideoFactory.layer(VideoFactoryHandlers).pipe(Layer.provide(memoryNotifier().layer)),
+  ).pipe(Effect.provide(Domain.InMemory), Effect.scoped),
+);
+```
+
+- [ ] **Step 2: テストが失敗することを確認**
+
+Run: `pnpm --filter @vf/domain test`
+Expected: FAIL（`../src/Production/Notifier.ts` が見つからない）
+
+- [ ] **Step 3: 実装**
+
+`packages/core/domain/src/Production/StageFailure.rejection.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+
+/** ステージの失敗。transient なら同じステップ内でリトライする。 */
+export class StageFailure extends Domain.Rejection("StageFailure", {
+  reason: Schema.String,
+  transient: Schema.Boolean,
+}) {}
+```
+
+`packages/core/domain/src/Production/Newsroom.external.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { PackId, RunId } from "../Episode/Episode.id.ts";
+import { ArtifactMap, Window } from "../Episode/Values.ts";
+import { StageFailure } from "./StageFailure.rejection.ts";
+
+export const StageArgs = { runId: RunId, packId: PackId, window: Window, inputs: ArtifactMap };
+export const StageResult = { artifacts: ArtifactMap };
+
+export class Newsroom extends Domain.ExternalSystem(
+  "Newsroom",
+  {
+    collect: { args: StageArgs, success: StageResult, error: StageFailure },
+    select: { args: StageArgs, success: StageResult, error: StageFailure },
+    write: {
+      args: { ...StageArgs, revision: Schema.Int, feedback: Schema.NullOr(Schema.String) },
+      success: StageResult,
+      error: StageFailure,
+    },
+  },
+  { description: "ニュースの収集、トピックの選定、台本の執筆。" },
+) {}
+```
+
+`packages/core/domain/src/Production/Studio.external.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { StageArgs, StageResult } from "./Newsroom.external.ts";
+import { StageFailure } from "./StageFailure.rejection.ts";
+
+export class Studio extends Domain.ExternalSystem(
+  "Studio",
+  {
+    narrate: { args: StageArgs, success: StageResult, error: StageFailure },
+    resolveVisuals: { args: StageArgs, success: StageResult, error: StageFailure },
+    /** ジョブを起動して即座に返る。結果は RecordJobResult で届く。 */
+    startRender: {
+      args: { ...StageArgs, attempt: Schema.Int, job: Schema.String, jobAttempt: Schema.Int },
+      success: {},
+      error: StageFailure,
+    },
+    package: { args: StageArgs, success: StageResult, error: StageFailure },
+  },
+  { description: "音声、ビジュアルの解決、レンダリング、メタデータとサムネイル。" },
+) {}
+```
+
+`packages/core/domain/src/Production/Channel.external.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { StageArgs } from "./Newsroom.external.ts";
+import { StageFailure } from "./StageFailure.rejection.ts";
+import { ArtifactMap } from "../Episode/Values.ts";
+
+export class Channel extends Domain.ExternalSystem(
+  "Channel",
+  {
+    /** runId について冪等であること（同じ runId で2本上げない）。 */
+    publish: {
+      args: StageArgs,
+      success: { artifacts: ArtifactMap, videoIds: Schema.Array(Schema.String) },
+      error: StageFailure,
+    },
+  },
+  { description: "動画の公開（予約投稿）。" },
+) {}
+```
+
+`packages/core/domain/src/Production/Notifier.ts`:
+```ts
+import type { RuntimeContext } from "alchemy";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import type { RunId } from "../Episode/Episode.id.ts";
+
+export type NoticeKind = "review-requested" | "failed" | "published" | "rejected";
+
+export interface Notice {
+  readonly runId: RunId;
+  readonly kind: NoticeKind;
+  readonly message: string;
+}
+
+/** 運用者への通知。失敗しても Episode は止めない（実装側で握りつぶしてログに残す）。 */
+export class Notifier extends Context.Service<
+  Notifier,
+  { readonly notify: (notice: Notice) => Effect.Effect<void, never, RuntimeContext> }
+>()("VideoFactory/Notifier") {}
+
+/** 送った通知を配列に溜める実装（Story・テスト用）。 */
+export const memoryNotifier = () => {
+  const sent: Array<Notice> = [];
+  return {
+    sent,
+    layer: Layer.succeed(Notifier, { notify: (notice) => Effect.sync(() => void sent.push(notice)) }),
+  };
+};
+```
+
+`packages/core/domain/src/VideoFactory.model.ts`（この時点では集約のみ。Task 7 で Saga と Policy を足す）:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Layer from "effect/Layer";
+import { Episode } from "./Episode/Episode.aggregate.ts";
+
+export class VideoFactory extends Domain.Model("VideoFactory", {
+  aggregates: [Episode],
+}) {}
+
+export const VideoFactoryHandlers = Layer.empty;
+```
+
+- [ ] **Step 4: テストが通ることを確認**
+
+Run: `pnpm --filter @vf/domain test`
+Expected: PASS。`Domain.DefinitionError` が出た場合は、メッセージが指す宣言を直す。
+
+- [ ] **Step 5: コミット**
+
+```bash
+git add packages/core/domain/src/Production packages/core/domain/src/VideoFactory.model.ts packages/core/domain/test/Model.test.ts
+git commit -m "feat(domain): ステージ単位の外部システムと Notifier ポート、モデル定義を追加"
+```
+
+---
+
+### Task 7: Walking skeleton — Saga と Policy（差し戻し1回を含む一連の流れ）
+
+**Files:**
+- Create: `packages/core/domain/src/Episode/ProduceEpisode.saga.ts`, `EpisodeOrchestration.policy.ts`, `ReviewDeadline.policy.ts`, `JobDeadline.policy.ts`, `Notifications.policy.ts`
+- Modify: `packages/core/domain/src/VideoFactory.model.ts`
+- Create: `packages/core/domain/test/fixtures.ts`, `packages/core/domain/test/steps.ts`
+- Test: `packages/core/domain/test/Pipeline.story.test.ts`
+
+このタスクで設計の前提（Saga のキー `{runId}#{attempt}` と、実行時に名前を組み立てる DurableDeferred）を確かめる。
+
+- [ ] **Step 1: テスト用の値とヘルパーを作成**
+
+`packages/core/domain/test/fixtures.ts`:
+```ts
+import { Story } from "@alchemy.run/domain/Story";
+import * as Layer from "effect/Layer";
+import { Episode } from "../src/Episode/Episode.aggregate.ts";
+import { PackId, RunId, sagaKeyOf } from "../src/Episode/Episode.id.ts";
+import type { EpisodeSettings } from "../src/Episode/EpisodeSettings.ts";
+import { Channel } from "../src/Production/Channel.external.ts";
+import { Newsroom } from "../src/Production/Newsroom.external.ts";
+import { memoryNotifier } from "../src/Production/Notifier.ts";
+import { Studio } from "../src/Production/Studio.external.ts";
+import { VideoFactory, VideoFactoryHandlers } from "../src/VideoFactory.model.ts";
+
+export const RUN = RunId.make("fx-daily:2026-12-24");
+export const PACK = PackId.make("fx-daily");
+export const ep = Episode.ref(RUN);
+export const key = (attempt: number) => sagaKeyOf(RUN, attempt);
+export const WINDOW = { from: "2026-12-23T22:00:00.000Z", to: "2026-12-24T22:00:00.000Z" };
+
+export const settings = (overrides: {
+  readonly gate?: boolean;
+  readonly onTimeout?: "reject" | "approve";
+  readonly maxRevisions?: number;
+  readonly publishGate?: boolean;
+  readonly maxAttempts?: number;
+} = {}): EpisodeSettings => ({
+  review: {
+    gate: overrides.gate ?? true,
+    timeoutMinutes: 120,
+    onTimeout: overrides.onTimeout ?? "reject",
+    maxRevisions: overrides.maxRevisions ?? 2,
+  },
+  publishGate: overrides.publishGate ?? false,
+  render: { deadlineMinutes: 60, maxAttempts: overrides.maxAttempts ?? 2 },
+});
+
+/** 各ステージの成果物（stub の応答として使う）。 */
+export const ART = {
+  collect: { "collect.items": `runs/${RUN}/collect/items.json` },
+  select: { "select.topics": `runs/${RUN}/select/topics.json` },
+  script: (revision: number) => ({ "script.script": `runs/${RUN}/script/r${revision}.json` }),
+  voice: { "voice.narration": `runs/${RUN}/voice/narration.json` },
+  resolveVisuals: { "visuals.resolved": `runs/${RUN}/visuals/visuals.json` },
+  render: { "render.long": `runs/${RUN}/render/long.mp4` },
+  package: { "package.metadata": `runs/${RUN}/package/metadata.json` },
+  publish: { "publish.result": `runs/${RUN}/publish/publish.json` },
+} as const;
+
+/** 新しい notifier で Story を作る（テストごとに通知を独立させる）。 */
+export const makeStory = () => {
+  const notifier = memoryNotifier();
+  const story = Story.make(VideoFactory, {
+    layer: VideoFactoryHandlers.pipe(Layer.provide(notifier.layer)),
+    stub: [Newsroom, Studio, Channel],
+  });
+  return { story, notifier };
+};
+```
+
+`packages/core/domain/test/steps.ts`:
+```ts
+import { Story } from "@alchemy.run/domain/Story";
+import { EpisodePublished } from "../src/Episode/RecordPublished.command.ts";
+import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
+import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
+import { RequestEpisode, EpisodeRequested } from "../src/Episode/RequestEpisode.command.ts";
+import { JobFinished } from "../src/Episode/SharedEvents.ts";
+import { JobStarted } from "../src/Episode/StartJob.command.ts";
+import { ScriptSubmittedForReview } from "../src/Episode/SubmitForReview.command.ts";
+import type { EpisodeSettings } from "../src/Episode/EpisodeSettings.ts";
+import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
+import { Channel } from "../src/Production/Channel.external.ts";
+import { Newsroom } from "../src/Production/Newsroom.external.ts";
+import { Studio } from "../src/Production/Studio.external.ts";
+import { ART, ep, key, PACK, RUN, WINDOW } from "./fixtures.ts";
+
+/** Episode を開始し、EpisodeRequested を確認する。 */
+export const requestEpisode = (s: EpisodeSettings) => [
+  Story.when(
+    new RequestEpisode({ runId: RUN, packId: PACK, window: WINDOW, settings: s, trigger: "cron" }),
+  ),
+  Story.then(
+    ep,
+    new EpisodeRequested({ packId: PACK, window: WINDOW, settings: s, trigger: "cron" }),
+  ),
+];
+
+export const collectAndSelect = (attempt = 1) => [
+  Story.call(Newsroom.collect, { runId: RUN }),
+  Story.succeed(Newsroom.collect, { artifacts: ART.collect }),
+  Story.then(ep, new StageCompleted({ attempt, stage: "collect", artifacts: ART.collect })),
+  Story.call(Newsroom.select, { runId: RUN }),
+  Story.succeed(Newsroom.select, { artifacts: ART.select }),
+  Story.then(ep, new StageCompleted({ attempt, stage: "select", artifacts: ART.select })),
+];
+
+/** revision の台本を書き、レビューに出されたことを確認する（ゲート ON）。 */
+export const writeForReview = (revision: number, feedback: string | null, attempt = 1) => [
+  Story.call(Newsroom.write, { runId: RUN, revision, feedback }),
+  Story.succeed(Newsroom.write, { artifacts: ART.script(revision) }),
+  Story.then(
+    ep,
+    new ScriptSubmittedForReview({
+      attempt,
+      revision,
+      candidate: ART.script(revision),
+      timeoutMinutes: 120,
+    }),
+  ),
+];
+
+/** 台本確定後の Voice → ResolveVisuals → Render（1回で成功）→ Package → Publish → Saga 完了。 */
+export const finishAfterScript = (attempt = 1) => [
+  Story.call(Studio.narrate, { runId: RUN }),
+  Story.succeed(Studio.narrate, { artifacts: ART.voice }),
+  Story.then(ep, new StageCompleted({ attempt, stage: "voice", artifacts: ART.voice })),
+  Story.call(Studio.resolveVisuals, { runId: RUN }),
+  Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
+  Story.then(
+    ep,
+    new StageCompleted({ attempt, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
+  ),
+  ...renderSucceeds(attempt, 1),
+  ...packageAndPublish(attempt),
+];
+
+/** jobAttempt 回目のレンダリングを起動し、成功で終わらせる。 */
+export const renderSucceeds = (attempt: number, jobAttempt: number) => [
+  ...renderStarts(attempt, jobAttempt),
+  Story.when(
+    new RecordJobResult({
+      runId: RUN,
+      attempt,
+      job: "render",
+      jobAttempt,
+      result: { _tag: "Succeeded", artifacts: ART.render },
+    }),
+  ),
+  Story.then(
+    ep,
+    new JobFinished({
+      attempt,
+      job: "render",
+      jobAttempt,
+      result: { _tag: "Succeeded", artifacts: ART.render },
+    }),
+    new StageCompleted({ attempt, stage: "render", artifacts: ART.render }),
+  ),
+];
+
+/** jobAttempt 回目のレンダリングの起動までを確認する。 */
+export const renderStarts = (attempt: number, jobAttempt: number) => [
+  Story.then(ep, new JobStarted({ attempt, job: "render", jobAttempt, deadlineMinutes: 60 })),
+  Story.call(Studio.startRender, { runId: RUN, jobAttempt }),
+  Story.succeed(Studio.startRender, {}),
+];
+
+export const packageAndPublish = (attempt: number) => [
+  Story.call(Studio.package, { runId: RUN }),
+  Story.succeed(Studio.package, { artifacts: ART.package }),
+  Story.then(ep, new StageCompleted({ attempt, stage: "package", artifacts: ART.package })),
+  ...publish(attempt),
+];
+
+export const publish = (attempt: number) => [
+  Story.call(Channel.publish, { runId: RUN }),
+  Story.succeed(Channel.publish, { artifacts: ART.publish, videoIds: ["yt-long", "yt-short"] }),
+  Story.then(ep, new EpisodePublished({ attempt, videoIds: ["yt-long", "yt-short"] })),
+  Story.saga(ProduceEpisode, key(attempt), { _tag: "Completed", result: undefined }),
+];
+```
+
+- [ ] **Step 2: 失敗するテスト（walking skeleton）を書く**
+
+`packages/core/domain/test/Pipeline.story.test.ts`:
+```ts
+import { Story } from "@alchemy.run/domain/Story";
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
+import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
+import { RequestRevision, RevisionRequested } from "../src/Episode/RequestRevision.command.ts";
+import { ScriptApproved } from "../src/Episode/SharedEvents.ts";
+import { Newsroom } from "../src/Production/Newsroom.external.ts";
+import { ART, ep, makeStory, RUN, settings } from "./fixtures.ts";
+import { collectAndSelect, finishAfterScript, requestEpisode, writeForReview } from "./steps.ts";
+
+it.effect("walking skeleton: 差し戻し1回のあと承認され、公開まで進む", () => {
+  const { story, notifier } = makeStory();
+  return story(
+    ...requestEpisode(settings()),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.when(new RequestRevision({ runId: RUN, revision: 1, comment: "数値を確認", by: "op" })),
+    Story.then(ep, new RevisionRequested({ attempt: 1, revision: 1, comment: "数値を確認", by: "op" })),
+    ...writeForReview(2, "数値を確認"),
+    Story.when(new ApproveScript({ runId: RUN, revision: 2, by: "op" })),
+    Story.then(
+      ep,
+      new ScriptApproved({ attempt: 1, revision: 2, by: "op" }),
+      new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(2) }),
+    ),
+    ...finishAfterScript(),
+  ).pipe(
+    Effect.tap(() =>
+      Effect.sync(() =>
+        expect(notifier.sent.map((notice) => notice.kind)).toEqual([
+          "review-requested",
+          "review-requested",
+          "published",
+        ]),
+      ),
+    ),
+  );
+});
+
+it.effect("ゲート OFF なら、台本はレビューを経ずに確定する", () => {
+  const { story } = makeStory();
+  return story(
+    ...requestEpisode(settings({ gate: false })),
+    ...collectAndSelect(),
+    Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
+    Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
+    Story.then(ep, new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) })),
+    ...finishAfterScript(),
+  );
+});
+```
+
+- [ ] **Step 3: テストが失敗することを確認**
+
+Run: `pnpm --filter @vf/domain test -- Pipeline`
+Expected: FAIL（`../src/Episode/ProduceEpisode.saga.ts` が見つからない）
+
+- [ ] **Step 4: Saga を実装**
+
+`packages/core/domain/src/Episode/ProduceEpisode.saga.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import type * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
+import { Activity, DurableDeferred, Workflow } from "effect/workflow";
+import { Channel } from "../Production/Channel.external.ts";
+import { Newsroom } from "../Production/Newsroom.external.ts";
+import { StageFailure } from "../Production/StageFailure.rejection.ts";
+import { Studio } from "../Production/Studio.external.ts";
+import { Episode } from "./Episode.aggregate.ts";
+import { PackId, RunId, SagaKey } from "./Episode.id.ts";
+import { EpisodeSettings } from "./EpisodeSettings.ts";
+import { MarkFailed } from "./MarkFailed.command.ts";
+import { RecordPublished } from "./RecordPublished.command.ts";
+import { RecordStageCompleted } from "./RecordStageCompleted.command.ts";
+import { type Stage, STAGES } from "./Stage.ts";
+import { StartJob } from "./StartJob.command.ts";
+import { SubmitForPublish } from "./SubmitForPublish.command.ts";
+import { SubmitForReview } from "./SubmitForReview.command.ts";
+import { ArtifactMap, JobResult, StageRecord, Window } from "./Values.ts";
+
+/** レビューの結果。却下は Saga の中断（interrupt）で伝えるので、ここには含めない。 */
+export const ReviewDecision = Schema.Union([
+  Schema.TaggedStruct("Approved", {}),
+  Schema.TaggedStruct("Revise", { comment: Schema.String }),
+]);
+
+/** revision ごとに別の Deferred にする（同じ名前だと、完了済みの値が返るだけになる）。 */
+export const reviewDeferred = (revision: number) =>
+  DurableDeferred.make(`review#${revision}`, { success: ReviewDecision });
+
+/** ジョブの試行ごとに別の Deferred にする。 */
+export const jobDeferred = (job: string, jobAttempt: number) =>
+  DurableDeferred.make(`${job}#${jobAttempt}`, { success: JobResult });
+
+export const PublishApproval = DurableDeferred.make("publish", {
+  success: Schema.Literal("approved"),
+});
+
+/**
+ * 1本の動画を作る工程表。キーは `{runId}#{attempt}`。再開時は、Episode が記録した
+ * 完了済みステージ（completed）の成果物を再利用して飛ばす。
+ */
+export class ProduceEpisode extends Domain.Saga(
+  "ProduceEpisode",
+  {
+    key: SagaKey,
+    input: {
+      runId: RunId,
+      packId: PackId,
+      window: Window,
+      settings: EpisodeSettings,
+      attempt: Schema.Int,
+      revision: Schema.Int,
+      completed: Schema.Array(StageRecord),
+    },
+    rejects: [StageFailure],
+  },
+  { description: "収集から公開までを1ステップずつ進める。失敗したら Episode に記録する。" },
+) {}
+
+const reasonOf = (cause: Cause.Cause<unknown>): string => {
+  const failure = cause.reasons.find((reason) => reason._tag === "Fail");
+  const error = failure?._tag === "Fail" ? (failure.error as { readonly _tag?: string }) : undefined;
+  return error?._tag === "StageFailure" ? (error as StageFailure).reason : "interrupted";
+};
+
+const retryTransient = <A, R>(effect: Effect.Effect<A, StageFailure, R>) =>
+  effect.pipe(Effect.retry({ times: 2, while: (failure) => failure.transient }));
+
+export const ProduceEpisodeLive = ProduceEpisode.toLayer(
+  Effect.gen(function* () {
+    const episodes = yield* Episode;
+    const newsroom = yield* Newsroom;
+    const studio = yield* Studio;
+    const channel = yield* Channel;
+
+    return Effect.fn(function* (input) {
+      const { runId, packId, window, settings, attempt } = input;
+      const done = new Map(input.completed.map((record) => [record.stage, record.artifacts]));
+      let current: Stage = STAGES.find((stage) => !done.has(stage)) ?? "publish";
+      let acc: ArtifactMap = Object.assign({}, ...input.completed.map((r) => r.artifacts));
+
+      // 最初に登録するので最後に走る: 失敗・中断を Episode に記録する。
+      yield* Workflow.addFinalizer((exit) =>
+        Exit.isSuccess(exit)
+          ? Effect.void
+          : Activity.make({
+              name: "record-failure",
+              execute: episodes.send(
+                new MarkFailed({ runId, attempt, stage: current, reason: reasonOf(exit.cause) }),
+              ),
+            }).pipe(Effect.orDie),
+      );
+
+      const args = () => ({ runId, packId, window, inputs: acc });
+      const record = (stage: Stage, artifacts: ArtifactMap) =>
+        episodes.send(new RecordStageCompleted({ runId, attempt, stage, artifacts }));
+
+      /** 1ステージを実行する（完了済みなら飛ばす）。外部呼び出しと記録を1ステップで行う。 */
+      const runStage = (
+        stage: Stage,
+        call: () => Effect.Effect<{ readonly artifacts: ArtifactMap }, StageFailure>,
+      ) =>
+        Effect.gen(function* () {
+          const prior = done.get(stage);
+          if (prior !== undefined) return prior;
+          current = stage;
+          const artifacts = yield* Activity.make({
+            name: stage,
+            success: ArtifactMap,
+            error: StageFailure,
+            execute: Effect.gen(function* () {
+              const { artifacts } = yield* retryTransient(call());
+              yield* record(stage, artifacts);
+              return artifacts;
+            }),
+          });
+          acc = { ...acc, ...artifacts };
+          return artifacts;
+        });
+
+      yield* runStage("collect", () => newsroom.collect(args()));
+      yield* runStage("select", () => newsroom.select(args()));
+
+      // Script: レビューのループ（revision ごとに別のステップと Deferred）。
+      if (!done.has("script")) {
+        current = "script";
+        let revision = input.revision;
+        let feedback: string | null = null;
+        let approved: ArtifactMap | undefined;
+        while (approved === undefined) {
+          const candidate = yield* Activity.make({
+            name: `script#${revision}`,
+            success: ArtifactMap,
+            error: StageFailure,
+            execute: retryTransient(newsroom.write({ ...args(), revision, feedback })).pipe(
+              Effect.map((result) => result.artifacts),
+            ),
+          });
+          if (!settings.review.gate) {
+            approved = candidate;
+            break;
+          }
+          yield* Activity.make({
+            name: `submit#${revision}`,
+            execute: episodes.send(new SubmitForReview({ runId, attempt, revision, candidate })),
+          });
+          const decision = yield* DurableDeferred.await(reviewDeferred(revision));
+          if (decision._tag === "Approved") {
+            approved = candidate;
+          } else {
+            feedback = decision.comment;
+            revision += 1;
+          }
+        }
+        const script = approved;
+        yield* Activity.make({ name: "script", execute: record("script", script) });
+        acc = { ...acc, ...script };
+      }
+
+      yield* runStage("voice", () => studio.narrate(args()));
+      yield* runStage("resolveVisuals", () => studio.resolveVisuals(args()));
+
+      // Render: 長時間ジョブ。起動して返り、結果を Deferred で待つ。
+      if (!done.has("render")) {
+        current = "render";
+        for (let jobAttempt = 1; ; jobAttempt++) {
+          yield* Activity.make({
+            name: `render-start#${jobAttempt}`,
+            error: StageFailure,
+            execute: Effect.gen(function* () {
+              yield* episodes.send(new StartJob({ runId, attempt, job: "render", jobAttempt }));
+              yield* retryTransient(
+                studio.startRender({ ...args(), attempt, job: "render", jobAttempt }),
+              );
+            }),
+          });
+          const result = yield* DurableDeferred.await(jobDeferred("render", jobAttempt));
+          if (result._tag === "Succeeded") {
+            yield* Activity.make({ name: "render", execute: record("render", result.artifacts) });
+            acc = { ...acc, ...result.artifacts };
+            break;
+          }
+          if (!result.transient || jobAttempt >= settings.render.maxAttempts) {
+            return yield* new StageFailure({ reason: `render: ${result.reason}`, transient: false });
+          }
+        }
+      }
+
+      yield* runStage("package", () => studio.package(args()));
+
+      // Publish: 任意の PublishGate のあと、1度だけ公開して記録する。
+      current = "publish";
+      if (settings.publishGate) {
+        yield* Activity.make({
+          name: "submit-publish",
+          execute: episodes.send(new SubmitForPublish({ runId, attempt })),
+        });
+        yield* DurableDeferred.await(PublishApproval);
+      }
+      const published = yield* Activity.make({
+        name: "publish",
+        success: Schema.Struct({ videoIds: Schema.Array(Schema.String) }),
+        error: StageFailure,
+        execute: retryTransient(channel.publish(args())).pipe(
+          Effect.map((result) => ({ videoIds: result.videoIds })),
+        ),
+      });
+      yield* Activity.make({
+        name: "record-published",
+        execute: episodes.send(new RecordPublished({ runId, attempt, videoIds: published.videoIds })),
+      });
+    });
+  }),
+);
+```
+
+- [ ] **Step 5: Policy を実装**
+
+`packages/core/domain/src/Episode/EpisodeOrchestration.policy.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Effect from "effect/Effect";
+import { PublishApproved } from "./ApprovePublish.command.ts";
+import { Episode } from "./Episode.aggregate.ts";
+import { sagaKeyOf } from "./Episode.id.ts";
+import { jobDeferred, ProduceEpisode, PublishApproval, reviewDeferred } from "./ProduceEpisode.saga.ts";
+import { RevisionRequested } from "./RequestRevision.command.ts";
+import { EpisodeRequested } from "./RequestEpisode.command.ts";
+import { EpisodeRetried } from "./RetryEpisode.command.ts";
+import { EpisodeRejected, JobFinished, ScriptApproved } from "./SharedEvents.ts";
+
+/** Episode のイベントを Saga に伝える: 起動・再開、レビューとジョブと公開の signal、却下による中断。 */
+export class EpisodeOrchestration extends Domain.Policy("EpisodeOrchestration", {
+  from: Episode,
+  on: [
+    EpisodeRequested,
+    EpisodeRetried,
+    ScriptApproved,
+    RevisionRequested,
+    EpisodeRejected,
+    JobFinished,
+    PublishApproved,
+  ],
+}) {}
+
+export const EpisodeOrchestrationLive = EpisodeOrchestration.toLayer(
+  Effect.gen(function* () {
+    const runs = yield* ProduceEpisode;
+    return Effect.fn(function* ({ source, event }) {
+      const runId = source.id;
+      switch (event._tag) {
+        case "EpisodeRequested":
+          yield* runs.start(sagaKeyOf(runId, 1), {
+            runId,
+            packId: event.packId,
+            window: event.window,
+            settings: event.settings,
+            attempt: 1,
+            revision: 1,
+            completed: [],
+          });
+          return;
+        case "EpisodeRetried":
+          yield* runs.start(sagaKeyOf(runId, event.attempt), {
+            runId,
+            packId: event.packId,
+            window: event.window,
+            settings: event.settings,
+            attempt: event.attempt,
+            revision: event.revision,
+            completed: event.completed,
+          });
+          return;
+        case "ScriptApproved":
+          return yield* runs
+            .get(sagaKeyOf(runId, event.attempt))
+            .signal(reviewDeferred(event.revision), { _tag: "Approved" });
+        case "RevisionRequested":
+          return yield* runs
+            .get(sagaKeyOf(runId, event.attempt))
+            .signal(reviewDeferred(event.revision), { _tag: "Revise", comment: event.comment });
+        case "EpisodeRejected":
+          return yield* runs.get(sagaKeyOf(runId, event.attempt)).interrupt;
+        case "JobFinished":
+          return yield* runs
+            .get(sagaKeyOf(runId, event.attempt))
+            .signal(jobDeferred(event.job, event.jobAttempt), event.result);
+        case "PublishApproved":
+          return yield* runs.get(sagaKeyOf(runId, event.attempt)).signal(PublishApproval, "approved");
+      }
+    });
+  }),
+);
+```
+
+`packages/core/domain/src/Episode/ReviewDeadline.policy.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import { Episode } from "./Episode.aggregate.ts";
+import { ExpireReview } from "./ExpireReview.command.ts";
+import { ScriptSubmittedForReview } from "./SubmitForReview.command.ts";
+
+/** レビューに出したら、その revision の期限を予約する。承認と期限の競合は Episode が決める。 */
+export class ReviewDeadline extends Domain.Policy("ReviewDeadline", {
+  from: Episode,
+  on: [ScriptSubmittedForReview],
+}) {}
+
+export const ReviewDeadlineLive = ReviewDeadline.toLayer(
+  Effect.gen(function* () {
+    const episodes = yield* Episode;
+    return Effect.fn(function* ({ source, event }) {
+      yield* episodes.schedule(new ExpireReview({ runId: source.id, revision: event.revision }), {
+        after: Duration.minutes(event.timeoutMinutes),
+      });
+    });
+  }),
+);
+```
+
+`packages/core/domain/src/Episode/JobDeadline.policy.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import { Episode } from "./Episode.aggregate.ts";
+import { ExpireJob } from "./ExpireJob.command.ts";
+import { JobStarted } from "./StartJob.command.ts";
+
+/** ジョブを起動したら期限を予約する。コールバックと期限の競合は Episode が決める。 */
+export class JobDeadline extends Domain.Policy("JobDeadline", {
+  from: Episode,
+  on: [JobStarted],
+}) {}
+
+export const JobDeadlineLive = JobDeadline.toLayer(
+  Effect.gen(function* () {
+    const episodes = yield* Episode;
+    return Effect.fn(function* ({ source, event }) {
+      yield* episodes.schedule(
+        new ExpireJob({
+          runId: source.id,
+          attempt: event.attempt,
+          job: event.job,
+          jobAttempt: event.jobAttempt,
+        }),
+        { after: Duration.minutes(event.deadlineMinutes) },
+      );
+    });
+  }),
+);
+```
+
+`packages/core/domain/src/Episode/Notifications.policy.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Effect from "effect/Effect";
+import { Notifier } from "../Production/Notifier.ts";
+import { Episode } from "./Episode.aggregate.ts";
+import { EpisodeFailed } from "./MarkFailed.command.ts";
+import { EpisodePublished } from "./RecordPublished.command.ts";
+import { EpisodeRejected } from "./SharedEvents.ts";
+import { ScriptSubmittedForReview } from "./SubmitForReview.command.ts";
+
+/** 運用者が知るべき出来事を通知する。 */
+export class Notifications extends Domain.Policy("Notifications", {
+  from: Episode,
+  on: [ScriptSubmittedForReview, EpisodeFailed, EpisodePublished, EpisodeRejected],
+}) {}
+
+export const NotificationsLive = Notifications.toLayer(
+  Effect.gen(function* () {
+    const notifier = yield* Notifier;
+    return Effect.fn(function* ({ source, event }) {
+      const runId = source.id;
+      switch (event._tag) {
+        case "ScriptSubmittedForReview":
+          return yield* notifier.notify({
+            runId,
+            kind: "review-requested",
+            message: `${runId} の台本 r${event.revision} がレビュー待ちです`,
+          });
+        case "EpisodeFailed":
+          return yield* notifier.notify({
+            runId,
+            kind: "failed",
+            message: `${runId} が ${event.stage} で失敗しました: ${event.reason}`,
+          });
+        case "EpisodePublished":
+          return yield* notifier.notify({
+            runId,
+            kind: "published",
+            message: `${runId} を公開しました: ${event.videoIds.join(", ")}`,
+          });
+        case "EpisodeRejected":
+          return yield* notifier.notify({
+            runId,
+            kind: "rejected",
+            message: `${runId} は却下されました（${event.by}）: ${event.reason}`,
+          });
+      }
+    });
+  }),
+);
+```
+
+- [ ] **Step 6: モデルに Saga と Policy を登録**
+
+`packages/core/domain/src/VideoFactory.model.ts` を次の内容に置き換える:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Layer from "effect/Layer";
+import { Episode } from "./Episode/Episode.aggregate.ts";
+import {
+  EpisodeOrchestration,
+  EpisodeOrchestrationLive,
+} from "./Episode/EpisodeOrchestration.policy.ts";
+import { JobDeadline, JobDeadlineLive } from "./Episode/JobDeadline.policy.ts";
+import { Notifications, NotificationsLive } from "./Episode/Notifications.policy.ts";
+import { ProduceEpisode, ProduceEpisodeLive } from "./Episode/ProduceEpisode.saga.ts";
+import { ReviewDeadline, ReviewDeadlineLive } from "./Episode/ReviewDeadline.policy.ts";
+
+export class VideoFactory extends Domain.Model("VideoFactory", {
+  aggregates: [Episode],
+  policies: [EpisodeOrchestration, ReviewDeadline, JobDeadline, Notifications],
+  sagas: [ProduceEpisode],
+}) {}
+
+/** Saga と Policy の実装。Newsroom / Studio / Channel / Notifier を要求する。 */
+export const VideoFactoryHandlers = Layer.mergeAll(
+  ProduceEpisodeLive,
+  EpisodeOrchestrationLive,
+  ReviewDeadlineLive,
+  JobDeadlineLive,
+  NotificationsLive,
+);
+```
+
+`packages/core/domain/test/Model.test.ts` は、外部システムの stub が無いと Layer を構築できない。そのため Story ランナーの構築で検証する形に置き換える:
+```ts
+import { it } from "@effect/vitest";
+import { makeStory } from "./fixtures.ts";
+
+it.effect("モデルの定義に問題がない（Story ランナーが構築できる）", () => makeStory().story());
+```
+
+- [ ] **Step 7: テストが通ることを確認**
+
+Run: `pnpm --filter @vf/domain test`
+Expected: PASS（Pipeline 2件と Model 1件を含む）
+
+**ここで失敗した場合の判断:**
+- 型エラーや Story の手順の過不足が原因なら、エラーメッセージに従って修正する。Story は不足している `then` / `call` を名指しで報告する。
+- `reviewDeferred(2)` で signal しても Saga が再開しない、または `sagaKeyOf` 形式のキーで `runs.get` が run を見つけない場合は、設計の前提が崩れている。**Task 8 以降に進まず**、ユーザーに報告して、フォールバック設計（1エピソード1 run、`retry#{n}` の Deferred で待つ）に切り替えるか判断を仰ぐ。
+
+- [ ] **Step 8: コミット**
+
+```bash
+git add packages/core/domain
+git commit -m "feat(domain): ProduceEpisode Saga と Policy を追加し、walking skeleton の Story を通す"
+```
+
+---
+
+### Task 8: レビューの Story（却下・タイムアウト・上限・古い revision）
+
+**Files:**
+- Test: `packages/core/domain/test/Review.story.test.ts`
+
+Saga と集約は Task 5・7 で実装済み。ここでは各分岐を Story で固定する。
+
+- [ ] **Step 1: テストを書く**
+
+`packages/core/domain/test/Review.story.test.ts`:
+```ts
+import { Story } from "@alchemy.run/domain/Story";
+import { it } from "@effect/vitest";
+import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
+import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
+import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
+import { RejectEpisode } from "../src/Episode/RejectEpisode.command.ts";
+import {
+  RequestRevision,
+  RevisionLimitReached,
+  RevisionRequested,
+} from "../src/Episode/RequestRevision.command.ts";
+import { EpisodeRejected, ScriptApproved } from "../src/Episode/SharedEvents.ts";
+import { StaleRevision } from "../src/Episode/StaleRevision.rejection.ts";
+import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
+import { collectAndSelect, finishAfterScript, requestEpisode, writeForReview } from "./steps.ts";
+
+it.effect("運用者が却下すると、Saga は中断される", () =>
+  makeStory().story(
+    ...requestEpisode(settings()),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.when(new RejectEpisode({ runId: RUN, reason: "材料不足", by: "op" })),
+    Story.then(ep, new EpisodeRejected({ attempt: 1, reason: "材料不足", by: "op" })),
+    Story.saga(ProduceEpisode, key(1), { _tag: "Interrupted" }),
+  ),
+);
+
+it.effect("レビュー期限が来たら、onTimeout=reject に従って却下する", () =>
+  makeStory().story(
+    Story.clock("2026-12-24T22:30:00Z"),
+    ...requestEpisode(settings({ onTimeout: "reject" })),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.advance("119 minutes"),
+    Story.then(ep),
+    Story.advance("1 minute"),
+    Story.then(ep, new EpisodeRejected({ attempt: 1, reason: "review timed out", by: "timeout" })),
+    Story.saga(ProduceEpisode, key(1), { _tag: "Interrupted" }),
+  ),
+);
+
+it.effect("onTimeout=approve なら、期限で自動承認して先に進む", () =>
+  makeStory().story(
+    Story.clock("2026-12-24T22:30:00Z"),
+    ...requestEpisode(settings({ onTimeout: "approve" })),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.advance("120 minutes"),
+    Story.then(
+      ep,
+      new ScriptApproved({ attempt: 1, revision: 1, by: "timeout" }),
+      new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) }),
+    ),
+    ...finishAfterScript(),
+  ),
+);
+
+it.effect("承認したあとに期限が来ても何も起きない", () =>
+  makeStory().story(
+    Story.clock("2026-12-24T22:30:00Z"),
+    ...requestEpisode(settings()),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.when(new ApproveScript({ runId: RUN, revision: 1, by: "op" })),
+    Story.then(
+      ep,
+      new ScriptApproved({ attempt: 1, revision: 1, by: "op" }),
+      new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) }),
+    ),
+    ...finishAfterScript(),
+    Story.advance("3 hours"),
+    Story.then(ep),
+  ),
+);
+
+it.effect("差し戻しの上限を超えると拒否される", () =>
+  makeStory().story(
+    ...requestEpisode(settings({ maxRevisions: 1 })),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.when(new RequestRevision({ runId: RUN, revision: 1, comment: "直して", by: "op" })),
+    Story.then(ep, new RevisionRequested({ attempt: 1, revision: 1, comment: "直して", by: "op" })),
+    ...writeForReview(2, "直して"),
+    Story.when(new RequestRevision({ runId: RUN, revision: 2, comment: "もう一度", by: "op" })),
+    Story.rejected(new RevisionLimitReached({ maxRevisions: 1 })),
+    Story.when(new RejectEpisode({ runId: RUN, reason: "上限", by: "op" })),
+    Story.then(ep, new EpisodeRejected({ attempt: 1, reason: "上限", by: "op" })),
+    Story.saga(ProduceEpisode, key(1), { _tag: "Interrupted" }),
+  ),
+);
+
+it.effect("古い revision の承認は拒否される", () =>
+  makeStory().story(
+    ...requestEpisode(settings()),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.when(new RequestRevision({ runId: RUN, revision: 1, comment: "直して", by: "op" })),
+    Story.then(ep, new RevisionRequested({ attempt: 1, revision: 1, comment: "直して", by: "op" })),
+    ...writeForReview(2, "直して"),
+    Story.when(new ApproveScript({ runId: RUN, revision: 1, by: "op" })),
+    Story.rejected(new StaleRevision({ current: 2 })),
+    Story.when(new ApproveScript({ runId: RUN, revision: 2, by: "op" })),
+    Story.then(
+      ep,
+      new ScriptApproved({ attempt: 1, revision: 2, by: "op" }),
+      new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(2) }),
+    ),
+    ...finishAfterScript(),
+  ),
+);
+```
+
+- [ ] **Step 2: テストを実行**
+
+Run: `pnpm --filter @vf/domain test -- Review`
+Expected: PASS（6件）。失敗した場合は Story の報告に従う。
+- 中断された Saga の finalizer は MarkFailed を送るが、Rejected 状態なので `[]` が返り、イベントは増えない。Story が `EpisodeFailed` を報告した場合は、`MarkFailed` の decide の `isActive` 判定を見直す。
+- `Story.advance` で予約コマンドが発火しない場合は、`Story.clock` を最初の `when` より前に置いているかを確認する。
+
+- [ ] **Step 3: コミット**
+
+```bash
+git add packages/core/domain/test/Review.story.test.ts
+git commit -m "test(domain): レビューの却下・タイムアウト・上限・古い revision を Story で固定"
+```
+
+---
+
+### Task 9: ジョブの Story（再試行・期限・古い結果・恒久的失敗）
+
+**Files:**
+- Test: `packages/core/domain/test/Jobs.story.test.ts`
+
+- [ ] **Step 1: テストを書く**
+
+`packages/core/domain/test/Jobs.story.test.ts`:
+```ts
+import { Story } from "@alchemy.run/domain/Story";
+import { it } from "@effect/vitest";
+import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
+import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
+import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
+import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
+import { JobFinished } from "../src/Episode/SharedEvents.ts";
+import { Newsroom } from "../src/Production/Newsroom.external.ts";
+import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
+import { Studio } from "../src/Production/Studio.external.ts";
+import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
+import {
+  collectAndSelect,
+  packageAndPublish,
+  renderStarts,
+  renderSucceeds,
+  requestEpisode,
+} from "./steps.ts";
+
+/** ゲート OFF で、Render の直前まで進める。 */
+const upToRender = (maxAttempts = 2) => [
+  ...requestEpisode(settings({ gate: false, maxAttempts })),
+  ...collectAndSelect(),
+  Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
+  Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
+  Story.then(ep, new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) })),
+  Story.call(Studio.narrate, { runId: RUN }),
+  Story.succeed(Studio.narrate, { artifacts: ART.voice }),
+  Story.then(ep, new StageCompleted({ attempt: 1, stage: "voice", artifacts: ART.voice })),
+  Story.call(Studio.resolveVisuals, { runId: RUN }),
+  Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
+  Story.then(
+    ep,
+    new StageCompleted({ attempt: 1, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
+  ),
+];
+
+const transientFailure = { _tag: "Failed" as const, reason: "container lost", transient: true };
+
+it.effect("一時的な失敗のあと、2回目のジョブで成功する", () =>
+  makeStory().story(
+    ...upToRender(),
+    ...renderStarts(1, 1),
+    Story.when(
+      new RecordJobResult({ runId: RUN, attempt: 1, job: "render", jobAttempt: 1, result: transientFailure }),
+    ),
+    Story.then(ep, new JobFinished({ attempt: 1, job: "render", jobAttempt: 1, result: transientFailure })),
+    ...renderSucceeds(1, 2),
+    ...packageAndPublish(1),
+  ),
+);
+
+it.effect("期限までに結果が来なければ一時的失敗として再試行し、古い結果は無視する", () =>
+  makeStory().story(
+    Story.clock("2026-12-24T22:30:00Z"),
+    ...upToRender(),
+    ...renderStarts(1, 1),
+    Story.advance("60 minutes"),
+    Story.then(
+      ep,
+      new JobFinished({
+        attempt: 1,
+        job: "render",
+        jobAttempt: 1,
+        result: { _tag: "Failed", reason: "deadline exceeded", transient: true },
+      }),
+    ),
+    ...renderStarts(1, 2),
+    // 1回目のジョブから遅れて届いた結果は無視される
+    Story.when(
+      new RecordJobResult({
+        runId: RUN,
+        attempt: 1,
+        job: "render",
+        jobAttempt: 1,
+        result: { _tag: "Succeeded", artifacts: ART.render },
+      }),
+    ),
+    Story.then(ep),
+    Story.when(
+      new RecordJobResult({
+        runId: RUN,
+        attempt: 1,
+        job: "render",
+        jobAttempt: 2,
+        result: { _tag: "Succeeded", artifacts: ART.render },
+      }),
+    ),
+    Story.then(
+      ep,
+      new JobFinished({
+        attempt: 1,
+        job: "render",
+        jobAttempt: 2,
+        result: { _tag: "Succeeded", artifacts: ART.render },
+      }),
+      new StageCompleted({ attempt: 1, stage: "render", artifacts: ART.render }),
+    ),
+    ...packageAndPublish(1),
+  ),
+);
+
+it.effect("恒久的な失敗なら、再試行せずに Episode を失敗にする", () => {
+  const permanent = { _tag: "Failed" as const, reason: "codec error", transient: false };
+  return makeStory().story(
+    ...upToRender(),
+    ...renderStarts(1, 1),
+    Story.when(
+      new RecordJobResult({ runId: RUN, attempt: 1, job: "render", jobAttempt: 1, result: permanent }),
+    ),
+    Story.then(
+      ep,
+      new JobFinished({ attempt: 1, job: "render", jobAttempt: 1, result: permanent }),
+      new EpisodeFailed({ attempt: 1, stage: "render", reason: "render: codec error" }),
+    ),
+    Story.saga(ProduceEpisode, key(1), {
+      _tag: "Rejected",
+      rejection: new StageFailure({ reason: "render: codec error", transient: false }),
+    }),
+  );
+});
+
+it.effect("最大試行回数に達したら、一時的失敗でも Episode を失敗にする", () =>
+  makeStory().story(
+    ...upToRender(1),
+    ...renderStarts(1, 1),
+    Story.when(
+      new RecordJobResult({ runId: RUN, attempt: 1, job: "render", jobAttempt: 1, result: transientFailure }),
+    ),
+    Story.then(
+      ep,
+      new JobFinished({ attempt: 1, job: "render", jobAttempt: 1, result: transientFailure }),
+      new EpisodeFailed({ attempt: 1, stage: "render", reason: "render: container lost" }),
+    ),
+    Story.saga(ProduceEpisode, key(1), {
+      _tag: "Rejected",
+      rejection: new StageFailure({ reason: "render: container lost", transient: false }),
+    }),
+  ),
+);
+```
+
+- [ ] **Step 2: テストを実行**
+
+Run: `pnpm --filter @vf/domain test -- Jobs`
+Expected: PASS（4件）
+
+- [ ] **Step 3: コミット**
+
+```bash
+git add packages/core/domain/test/Jobs.story.test.ts
+git commit -m "test(domain): レンダリングジョブの再試行・期限・古い結果・恒久的失敗を Story で固定"
+```
+
+---
+
+### Task 10: 失敗と再開の Story
+
+**Files:**
+- Test: `packages/core/domain/test/Failure.story.test.ts`
+
+- [ ] **Step 1: テストを書く**
+
+`packages/core/domain/test/Failure.story.test.ts`:
+```ts
+import { Story } from "@alchemy.run/domain/Story";
+import { it } from "@effect/vitest";
+import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
+import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
+import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
+import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
+import { EpisodeRetried, RetryEpisode } from "../src/Episode/RetryEpisode.command.ts";
+import { JobFinished } from "../src/Episode/SharedEvents.ts";
+import { Newsroom } from "../src/Production/Newsroom.external.ts";
+import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
+import { Studio } from "../src/Production/Studio.external.ts";
+import { ART, ep, key, makeStory, PACK, RUN, settings, WINDOW } from "./fixtures.ts";
+import {
+  collectAndSelect,
+  packageAndPublish,
+  renderStarts,
+  renderSucceeds,
+  requestEpisode,
+} from "./steps.ts";
+
+it.effect("一時的な失敗は同じステップの中でリトライする", () =>
+  makeStory().story(
+    ...requestEpisode(settings({ gate: false })),
+    Story.call(Newsroom.collect, { runId: RUN }),
+    Story.fail(Newsroom.collect, new StageFailure({ reason: "rate limited", transient: true })),
+    Story.call(Newsroom.collect, { runId: RUN }),
+    Story.succeed(Newsroom.collect, { artifacts: ART.collect }),
+    Story.then(ep, new StageCompleted({ attempt: 1, stage: "collect", artifacts: ART.collect })),
+    Story.call(Newsroom.select, { runId: RUN }),
+    Story.fail(Newsroom.select, new StageFailure({ reason: "no topics", transient: false })),
+    Story.then(ep, new EpisodeFailed({ attempt: 1, stage: "select", reason: "no topics" })),
+    Story.saga(ProduceEpisode, key(1), {
+      _tag: "Rejected",
+      rejection: new StageFailure({ reason: "no topics", transient: false }),
+    }),
+  ),
+);
+
+it.effect("RetryEpisode は失敗したステージから再開し、それ以前の成果物を再利用する", () => {
+  const s = settings({ gate: false, maxAttempts: 1 });
+  const permanent = { _tag: "Failed" as const, reason: "codec error", transient: false };
+  const reused = [
+    { stage: "collect" as const, artifacts: ART.collect },
+    { stage: "select" as const, artifacts: ART.select },
+    { stage: "script" as const, artifacts: ART.script(1) },
+    { stage: "voice" as const, artifacts: ART.voice },
+    { stage: "resolveVisuals" as const, artifacts: ART.resolveVisuals },
+  ];
+  return makeStory().story(
+    ...requestEpisode(s),
+    ...collectAndSelect(),
+    Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
+    Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
+    Story.then(ep, new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) })),
+    Story.call(Studio.narrate, { runId: RUN }),
+    Story.succeed(Studio.narrate, { artifacts: ART.voice }),
+    Story.then(ep, new StageCompleted({ attempt: 1, stage: "voice", artifacts: ART.voice })),
+    Story.call(Studio.resolveVisuals, { runId: RUN }),
+    Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
+    Story.then(
+      ep,
+      new StageCompleted({ attempt: 1, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
+    ),
+    ...renderStarts(1, 1),
+    Story.when(
+      new RecordJobResult({ runId: RUN, attempt: 1, job: "render", jobAttempt: 1, result: permanent }),
+    ),
+    Story.then(
+      ep,
+      new JobFinished({ attempt: 1, job: "render", jobAttempt: 1, result: permanent }),
+      new EpisodeFailed({ attempt: 1, stage: "render", reason: "render: codec error" }),
+    ),
+    Story.saga(ProduceEpisode, key(1), {
+      _tag: "Rejected",
+      rejection: new StageFailure({ reason: "render: codec error", transient: false }),
+    }),
+    // 再開: attempt 2 は render から。collect〜resolveVisuals は呼ばれない。
+    Story.when(new RetryEpisode({ runId: RUN, fromStage: null })),
+    Story.then(
+      ep,
+      new EpisodeRetried({
+        attempt: 2,
+        packId: PACK,
+        window: WINDOW,
+        settings: s,
+        revision: 1,
+        resumeFrom: "render",
+        completed: reused,
+      }),
+    ),
+    ...renderSucceeds(2, 1),
+    ...packageAndPublish(2),
+  );
+});
+
+it.effect("fromStage を指定すると、そのステージからやり直す", () => {
+  const s = settings({ gate: false });
+  return makeStory().story(
+    ...requestEpisode(s),
+    Story.call(Newsroom.collect, { runId: RUN }),
+    Story.succeed(Newsroom.collect, { artifacts: ART.collect }),
+    Story.then(ep, new StageCompleted({ attempt: 1, stage: "collect", artifacts: ART.collect })),
+    Story.call(Newsroom.select, { runId: RUN }),
+    Story.fail(Newsroom.select, new StageFailure({ reason: "bad", transient: false })),
+    Story.then(ep, new EpisodeFailed({ attempt: 1, stage: "select", reason: "bad" })),
+    Story.saga(ProduceEpisode, key(1), {
+      _tag: "Rejected",
+      rejection: new StageFailure({ reason: "bad", transient: false }),
+    }),
+    Story.when(new RetryEpisode({ runId: RUN, fromStage: "collect" })),
+    Story.then(
+      ep,
+      new EpisodeRetried({
+        attempt: 2,
+        packId: PACK,
+        window: WINDOW,
+        settings: s,
+        revision: 1,
+        resumeFrom: "collect",
+        completed: [],
+      }),
+    ),
+    ...collectAndSelect(2),
+    Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
+    Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
+    Story.then(ep, new StageCompleted({ attempt: 2, stage: "script", artifacts: ART.script(1) })),
+    Story.call(Studio.narrate, { runId: RUN }),
+    Story.succeed(Studio.narrate, { artifacts: ART.voice }),
+    Story.then(ep, new StageCompleted({ attempt: 2, stage: "voice", artifacts: ART.voice })),
+    Story.call(Studio.resolveVisuals, { runId: RUN }),
+    Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
+    Story.then(
+      ep,
+      new StageCompleted({ attempt: 2, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
+    ),
+    ...renderSucceeds(2, 1),
+    ...packageAndPublish(2),
+  );
+});
+```
+
+- [ ] **Step 2: テストを実行**
+
+Run: `pnpm --filter @vf/domain test -- Failure`
+Expected: PASS（3件）
+
+- [ ] **Step 3: コミット**
+
+```bash
+git add packages/core/domain/test/Failure.story.test.ts
+git commit -m "test(domain): ステージの失敗・リトライ・RetryEpisode による再開を Story で固定"
+```
+
+---
+
+### Task 11: PublishGate と拒否の Story
+
+**Files:**
+- Test: `packages/core/domain/test/Publish.story.test.ts`, `packages/core/domain/test/Rejections.story.test.ts`
+
+- [ ] **Step 1: テストを書く**
+
+`packages/core/domain/test/Publish.story.test.ts`:
+```ts
+import { Story } from "@alchemy.run/domain/Story";
+import { it } from "@effect/vitest";
+import {
+  ApprovePublish,
+  NotAwaitingPublish,
+  PublishApproved,
+} from "../src/Episode/ApprovePublish.command.ts";
+import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
+import { PublishApprovalRequested } from "../src/Episode/SubmitForPublish.command.ts";
+import { Newsroom } from "../src/Production/Newsroom.external.ts";
+import { Studio } from "../src/Production/Studio.external.ts";
+import { ART, ep, makeStory, RUN, settings } from "./fixtures.ts";
+import { collectAndSelect, publish, renderSucceeds, requestEpisode } from "./steps.ts";
+
+it.effect("PublishGate が有効なら、承認されるまで公開しない", () =>
+  makeStory().story(
+    ...requestEpisode(settings({ gate: false, publishGate: true })),
+    ...collectAndSelect(),
+    Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
+    Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
+    Story.then(ep, new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) })),
+    // 公開待ちになる前の承認は拒否される
+    Story.when(new ApprovePublish({ runId: RUN, by: "op" })),
+    Story.rejected(new NotAwaitingPublish()),
+    Story.call(Studio.narrate, { runId: RUN }),
+    Story.succeed(Studio.narrate, { artifacts: ART.voice }),
+    Story.then(ep, new StageCompleted({ attempt: 1, stage: "voice", artifacts: ART.voice })),
+    Story.call(Studio.resolveVisuals, { runId: RUN }),
+    Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
+    Story.then(
+      ep,
+      new StageCompleted({ attempt: 1, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
+    ),
+    ...renderSucceeds(1, 1),
+    Story.call(Studio.package, { runId: RUN }),
+    Story.succeed(Studio.package, { artifacts: ART.package }),
+    Story.then(
+      ep,
+      new StageCompleted({ attempt: 1, stage: "package", artifacts: ART.package }),
+      new PublishApprovalRequested({ attempt: 1 }),
+    ),
+    Story.when(new ApprovePublish({ runId: RUN, by: "op" })),
+    Story.then(ep, new PublishApproved({ attempt: 1, by: "op" })),
+    ...publish(1),
+  ),
+);
+```
+
+`packages/core/domain/test/Rejections.story.test.ts`（イベントを起こさない拒否だけを `given` で検証する。`given` は Policy を起動しない）:
+```ts
+import { Story } from "@alchemy.run/domain/Story";
+import { it } from "@effect/vitest";
+import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
+import { NotAwaitingReview } from "../src/Episode/NotAwaitingReview.rejection.ts";
+import { EpisodePublished } from "../src/Episode/RecordPublished.command.ts";
+import {
+  AlreadyTerminal,
+  NotRequested,
+  RejectEpisode,
+} from "../src/Episode/RejectEpisode.command.ts";
+import {
+  AlreadyRequested,
+  EpisodeRequested,
+  RequestEpisode,
+} from "../src/Episode/RequestEpisode.command.ts";
+import { NotFailed, RetryEpisode } from "../src/Episode/RetryEpisode.command.ts";
+import { ep, makeStory, PACK, RUN, settings, WINDOW } from "./fixtures.ts";
+
+const requested = new EpisodeRequested({
+  packId: PACK,
+  window: WINDOW,
+  settings: settings(),
+  trigger: "cron",
+});
+
+it.effect("同じ runId の RequestEpisode は1度しか受け付けない", () =>
+  makeStory().story(
+    Story.given(ep, requested),
+    Story.when(
+      new RequestEpisode({ runId: RUN, packId: PACK, window: WINDOW, settings: settings(), trigger: "manual" }),
+    ),
+    Story.rejected(new AlreadyRequested()),
+  ),
+);
+
+it.effect("レビュー待ちでなければ承認できない", () =>
+  makeStory().story(
+    Story.given(ep, requested),
+    Story.when(new ApproveScript({ runId: RUN, revision: 1, by: "op" })),
+    Story.rejected(new NotAwaitingReview()),
+  ),
+);
+
+it.effect("未開始の Episode は却下できない", () =>
+  makeStory().story(
+    Story.when(new RejectEpisode({ runId: RUN, reason: "x", by: "op" })),
+    Story.rejected(new NotRequested()),
+  ),
+);
+
+it.effect("公開済みの Episode は却下できない", () =>
+  makeStory().story(
+    Story.given(ep, requested, new EpisodePublished({ attempt: 1, videoIds: ["yt"] })),
+    Story.when(new RejectEpisode({ runId: RUN, reason: "x", by: "op" })),
+    Story.rejected(new AlreadyTerminal()),
+  ),
+);
+
+it.effect("失敗していない Episode は再開できない", () =>
+  makeStory().story(
+    Story.given(ep, requested),
+    Story.when(new RetryEpisode({ runId: RUN, fromStage: null })),
+    Story.rejected(new NotFailed()),
+  ),
+);
+```
+
+- [ ] **Step 2: テストを実行**
+
+Run: `pnpm --filter @vf/domain test -- Publish Rejections`
+Expected: PASS（6件）
+
+- [ ] **Step 3: コミット**
+
+```bash
+git add packages/core/domain/test/Publish.story.test.ts packages/core/domain/test/Rejections.story.test.ts
+git commit -m "test(domain): PublishGate と各コマンドの拒否を Story で固定"
+```
+
+---
+
+### Task 12: 状態の View と運用 API
+
+**Files:**
+- Create: `packages/core/domain/src/Episode/EpisodeStatus.view.ts`, `packages/core/domain/src/OperatorApi.api.ts`, `packages/core/domain/src/JobsApi.api.ts`
+- Modify: `packages/core/domain/src/VideoFactory.model.ts`（views に追加）
+- Test: `packages/core/domain/test/Pipeline.story.test.ts`（View の確認を追加）
+
+- [ ] **Step 1: 失敗するテストを書く**
+
+`packages/core/domain/test/Pipeline.story.test.ts` の先頭の import 群に次の1行を追加:
+```ts
+import { EpisodeStatus } from "../src/Episode/EpisodeStatus.view.ts";
+```
+
+同じファイルの末尾に追加:
+```ts
+it.effect("EpisodeStatus はレビュー待ちの revision と候補を見せ、公開後は videoId を見せる", () =>
+  makeStory().story(
+    ...requestEpisode(settings()),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.view(EpisodeStatus, ep, {
+      status: "awaiting-review",
+      revision: 1,
+      candidate: ART.script(1),
+      completedStages: ["collect", "select"],
+    }),
+    Story.when(new ApproveScript({ runId: RUN, revision: 1, by: "op" })),
+    Story.then(
+      ep,
+      new ScriptApproved({ attempt: 1, revision: 1, by: "op" }),
+      new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) }),
+    ),
+    ...finishAfterScript(),
+    Story.view(EpisodeStatus, ep, { status: "published", videoIds: ["yt-long", "yt-short"] }),
+  ),
+);
+```
+
+- [ ] **Step 2: テストが失敗することを確認**
+
+Run: `pnpm --filter @vf/domain test -- Pipeline`
+Expected: FAIL（`EpisodeStatus.view.ts` が見つからない）
+
+- [ ] **Step 3: 実装**
+
+`packages/core/domain/src/Episode/EpisodeStatus.view.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { Episode } from "./Episode.aggregate.ts";
+import { Stage } from "./Stage.ts";
+import { ArtifactMap } from "./Values.ts";
+
+export const EpisodeStatusValue = Schema.Literals([
+  "not-started",
+  "in-progress",
+  "awaiting-review",
+  "awaiting-publish",
+  "published",
+  "rejected",
+  "failed",
+]);
+
+/** 運用者が見る Episode の状況。 */
+export class EpisodeStatus extends Domain.View(
+  "EpisodeStatus",
+  {
+    from: [Episode],
+    key: Episode,
+    state: Schema.Struct({
+      status: EpisodeStatusValue,
+      attempt: Schema.Int,
+      revision: Schema.Int,
+      candidate: Schema.NullOr(ArtifactMap),
+      completedStages: Schema.Array(Stage),
+      failedStage: Schema.NullOr(Stage),
+      reason: Schema.NullOr(Schema.String),
+      videoIds: Schema.Array(Schema.String),
+    }),
+    initial: {
+      status: "not-started",
+      attempt: 0,
+      revision: 0,
+      candidate: null,
+      completedStages: [],
+      failedStage: null,
+      reason: null,
+      videoIds: [],
+    },
+    evolve: {
+      EpisodeRequested: (v) => ({ ...v, status: "in-progress" as const, attempt: 1, revision: 1 }),
+      StageCompleted: (v, e) => ({ ...v, completedStages: [...v.completedStages, e.stage] }),
+      ScriptSubmittedForReview: (v, e) => ({
+        ...v,
+        status: "awaiting-review" as const,
+        revision: e.revision,
+        candidate: e.candidate,
+      }),
+      ScriptApproved: (v) => ({ ...v, status: "in-progress" as const, candidate: null }),
+      RevisionRequested: (v, e) => ({
+        ...v,
+        status: "in-progress" as const,
+        revision: e.revision + 1,
+        candidate: null,
+      }),
+      PublishApprovalRequested: (v) => ({ ...v, status: "awaiting-publish" as const }),
+      PublishApproved: (v) => ({ ...v, status: "in-progress" as const }),
+      EpisodePublished: (v, e) => ({ ...v, status: "published" as const, videoIds: e.videoIds }),
+      EpisodeRejected: (v, e) => ({ ...v, status: "rejected" as const, reason: e.reason }),
+      EpisodeFailed: (v, e) => ({
+        ...v,
+        status: "failed" as const,
+        failedStage: e.stage,
+        reason: e.reason,
+      }),
+      EpisodeRetried: (v, e) => ({
+        ...v,
+        status: "in-progress" as const,
+        attempt: e.attempt,
+        completedStages: e.completed.map((record) => record.stage),
+        failedStage: null,
+        reason: null,
+      }),
+    },
+  },
+  { description: "Episode の進捗、レビュー待ちの候補、失敗理由、公開した videoId。" },
+) {}
+```
+
+`packages/core/domain/src/OperatorApi.api.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import { VideoFactory } from "./VideoFactory.model.ts";
+
+/** 運用者向け。Worker の前段（Cloudflare Access + JWT 検証）で認証してから届く。 */
+export class OperatorApi extends Domain.Api(
+  "OperatorApi",
+  {
+    model: VideoFactory,
+    commands: [
+      "RequestEpisode",
+      "ApproveScript",
+      "RequestRevision",
+      "RejectEpisode",
+      "ApprovePublish",
+      "RetryEpisode",
+    ],
+    views: ["EpisodeStatus"],
+    streams: [],
+    queries: [],
+  },
+  { description: "Episode の手動起動、レビュー、公開承認、再開、状況の確認。" },
+) {}
+```
+
+`packages/core/domain/src/JobsApi.api.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import { VideoFactory } from "./VideoFactory.model.ts";
+
+/** ジョブのコールバック用。Worker が署名トークンを検証してから、in-process で呼ぶ。 */
+export class JobsApi extends Domain.Api(
+  "JobsApi",
+  { model: VideoFactory, commands: ["RecordJobResult"], views: [], streams: [], queries: [] },
+  { description: "長時間ジョブの結果の記録。" },
+) {}
+```
+
+`packages/core/domain/src/VideoFactory.model.ts` の `Domain.Model` に `views` を追加:
+```ts
+import { EpisodeStatus } from "./Episode/EpisodeStatus.view.ts";
+
+export class VideoFactory extends Domain.Model("VideoFactory", {
+  aggregates: [Episode],
+  views: [EpisodeStatus],
+  policies: [EpisodeOrchestration, ReviewDeadline, JobDeadline, Notifications],
+  sagas: [ProduceEpisode],
+}) {}
+```
+
+注: `OperatorApi` と `JobsApi` は `VideoFactory` を import し、`VideoFactory` は Api を import しないので循環しない。
+
+- [ ] **Step 4: テストが通ることを確認**
+
+Run: `pnpm --filter @vf/domain test`
+Expected: PASS（全 Story）
+
+- [ ] **Step 5: コミット**
+
+```bash
+git add packages/core/domain
+git commit -m "feat(domain): EpisodeStatus View と運用・ジョブ用の Api を追加"
+```
+
+---
+
+### Task 13: Verify（集約の規則、時間制限あり）
+
+**Files:**
+- Test: `packages/core/domain/test/Episode.verify.test.ts`
+
+- [ ] **Step 1: テストを書く**
+
+`packages/core/domain/test/Episode.verify.test.ts`:
+```ts
+import * as Verify from "@alchemy.run/domain/Verify";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import { Episode } from "../src/Episode/Episode.aggregate.ts";
+
+it.effect(
+  "Episode は §6.3 の規則を守る",
+  () => Verify.aggregate(Episode).pipe(Effect.provide(NodeServices.layer)),
+  120_000,
+);
+```
+
+- [ ] **Step 2: テストを実行**
+
+Run: `pnpm --filter @vf/domain test -- verify`
+Expected: PASS。規則が破れる場合、Verify は破る最短のコマンド列を表示する。その列を読み、`decide` の該当分岐を直す（規則を弱めて通すのは禁止）。
+
+**時間制限:** このタスクに30分以上かかる場合、または規則が `proved` にならず `checked` に留まる場合でも、テストが PASS していれば次に進んでよい。`proved` に上げる作業はこのサブプロジェクトの範囲外とする。
+
+- [ ] **Step 3: コミット**
+
+```bash
+git add packages/core/domain/test/Episode.verify.test.ts
+git commit -m "test(domain): Episode の invariants と transitions を Verify で検証"
+```
+
+---
+
+### Task 14: adapters パッケージ（ArtifactStore・JobToken・LogNotifier）
+
+**Files:**
+- Create: `packages/core/adapters/package.json`, `tsconfig.json`, `vitest.config.ts`
+- Create: `packages/core/adapters/src/ArtifactStore.ts`, `JobToken.ts`, `LogNotifier.ts`
+- Test: `packages/core/adapters/test/JobToken.test.ts`, `packages/core/adapters/test/ArtifactStore.test.ts`
+
+- [ ] **Step 1: パッケージ設定を作成**
+
+`packages/core/adapters/package.json`:
+```json
+{
+  "name": "@vf/adapters",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": { "./*": "./src/*.ts" },
+  "scripts": { "test": "vitest run" },
+  "dependencies": {
+    "@vf/domain": "workspace:*",
+    "alchemy": "catalog:",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@effect/vitest": "catalog:",
+    "vitest": "catalog:"
+  }
+}
+```
+
+`packages/core/adapters/tsconfig.json`:
+```json
+{
+  "extends": "../../../tsconfig.base.json",
+  "include": ["src/**/*.ts", "test/**/*.ts", "vitest.config.ts"],
+  "compilerOptions": { "lib": ["ESNext", "DOM"] },
+  "references": [{ "path": "../domain" }]
+}
+```
+
+`packages/core/adapters/vitest.config.ts`:
+```ts
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({ test: { include: ["test/**/*.test.ts"] } });
+```
+
+- [ ] **Step 2: 失敗するテストを書く**
+
+`packages/core/adapters/test/JobToken.test.ts`:
+```ts
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import { signJobToken, verifyJobToken, type JobClaims } from "../src/JobToken.ts";
+
+const SECRET = "test-secret-0123456789";
+const claims: JobClaims = {
+  runId: "fx-daily:2026-12-24",
+  attempt: 1,
+  job: "render",
+  jobAttempt: 2,
+  exp: 2_000_000_000,
+};
+
+describe("JobToken", () => {
+  it.effect("署名したトークンは検証を通り、同じ claims を返す", () =>
+    Effect.gen(function* () {
+      const token = yield* signJobToken(SECRET, claims);
+      const verified = yield* verifyJobToken(SECRET, token, 1_900_000_000);
+      expect(verified).toEqual(claims);
+    }),
+  );
+
+  it.effect("別の秘密鍵では検証に失敗する", () =>
+    Effect.gen(function* () {
+      const token = yield* signJobToken(SECRET, claims);
+      const exit = yield* Effect.exit(verifyJobToken("other-secret", token, 1_900_000_000));
+      expect(Exit.isFailure(exit)).toBe(true);
+    }),
+  );
+
+  it.effect("改ざんした claims は検証に失敗する", () =>
+    Effect.gen(function* () {
+      const token = yield* signJobToken(SECRET, claims);
+      const [, signature] = token.split(".");
+      const forged = `${btoa(JSON.stringify({ ...claims, jobAttempt: 3 }))}.${signature}`;
+      const exit = yield* Effect.exit(verifyJobToken(SECRET, forged, 1_900_000_000));
+      expect(Exit.isFailure(exit)).toBe(true);
+    }),
+  );
+
+  it.effect("期限切れは検証に失敗する", () =>
+    Effect.gen(function* () {
+      const token = yield* signJobToken(SECRET, claims);
+      const exit = yield* Effect.exit(verifyJobToken(SECRET, token, 2_000_000_001));
+      expect(Exit.isFailure(exit)).toBe(true);
+    }),
+  );
+});
+```
+
+`packages/core/adapters/test/ArtifactStore.test.ts`:
+```ts
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import { ArtifactStore, memoryArtifactStore } from "../src/ArtifactStore.ts";
+
+it.effect("書いたテキストを読み戻せ、無いキーは null", () =>
+  Effect.gen(function* () {
+    const store = yield* ArtifactStore;
+    yield* store.putText("runs/r/collect/items.json", '{"items":[]}', "application/json");
+    expect(yield* store.getText("runs/r/collect/items.json")).toBe('{"items":[]}');
+    expect(yield* store.getText("runs/r/missing.json")).toBeNull();
+  }).pipe(Effect.provide(memoryArtifactStore())),
+);
+```
+
+- [ ] **Step 3: テストが失敗することを確認**
+
+Run: `pnpm install && pnpm --filter @vf/adapters test`
+Expected: FAIL（`../src/JobToken.ts` が見つからない）
+
+- [ ] **Step 4: 実装**
+
+`packages/core/adapters/src/JobToken.ts`:
+```ts
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+export const JobClaims = Schema.Struct({
+  runId: Schema.String,
+  attempt: Schema.Int,
+  job: Schema.String,
+  jobAttempt: Schema.Int,
+  /** 有効期限（UNIX 秒）。 */
+  exp: Schema.Int,
+});
+export type JobClaims = typeof JobClaims.Type;
+
+export class InvalidJobToken extends Schema.TaggedErrorClass<InvalidJobToken>()("InvalidJobToken", {
+  reason: Schema.String,
+}) {}
+
+const encoder = new TextEncoder();
+
+const toBase64Url = (bytes: Uint8Array): string =>
+  btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+
+const fromBase64Url = (text: string): Uint8Array => {
+  const padded = text.replaceAll("-", "+").replaceAll("_", "/");
+  return Uint8Array.from(atob(padded + "=".repeat((4 - (padded.length % 4)) % 4)), (c) =>
+    c.charCodeAt(0),
+  );
+};
+
+const hmacKey = (secret: string) =>
+  Effect.promise(() =>
+    crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [
+      "sign",
+      "verify",
+    ]),
+  );
+
+/** `base64url(claims).base64url(HMAC-SHA256)`。コンテナに渡すコールバック用のトークン。 */
+export const signJobToken = (secret: string, claims: JobClaims) =>
+  Effect.gen(function* () {
+    const body = toBase64Url(encoder.encode(JSON.stringify(claims)));
+    const key = yield* hmacKey(secret);
+    const signature = yield* Effect.promise(() =>
+      crypto.subtle.sign("HMAC", key, encoder.encode(body)),
+    );
+    return `${body}.${toBase64Url(new Uint8Array(signature))}`;
+  });
+
+/** 署名と期限を検証して claims を返す。`nowSeconds` はテストのために引数で受け取る。 */
+export const verifyJobToken = (secret: string, token: string, nowSeconds: number) =>
+  Effect.gen(function* () {
+    const [body, signature] = token.split(".");
+    if (!body || !signature) return yield* new InvalidJobToken({ reason: "malformed" });
+    const key = yield* hmacKey(secret);
+    const valid = yield* Effect.promise(() =>
+      crypto.subtle.verify("HMAC", key, fromBase64Url(signature), encoder.encode(body)),
+    );
+    if (!valid) return yield* new InvalidJobToken({ reason: "bad signature" });
+    const claims = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(JobClaims))(
+      new TextDecoder().decode(fromBase64Url(body)),
+    ).pipe(Effect.mapError(() => new InvalidJobToken({ reason: "bad claims" })));
+    if (claims.exp < nowSeconds) return yield* new InvalidJobToken({ reason: "expired" });
+    return claims;
+  });
+```
+
+注: 改ざんテストでは、本文を `btoa`（URL セーフでない base64）で作るため、署名が一致せず失敗する。effect 4.2 で `Schema.TaggedErrorClass` / `Schema.decodeUnknownEffect` / `Schema.fromJsonString` の名前が違う場合は、`node_modules/effect/dist/Schema.d.ts` で同等のもの（TaggedError クラス、Effect を返すデコード、JSON 文字列のパース）を探して置き換える。
+
+`packages/core/adapters/src/ArtifactStore.ts`:
+```ts
+import type { RuntimeContext } from "alchemy";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+/** 成果物の保存先（本番は R2）。アダプタ同士は R2 キーで成果物を受け渡す。 */
+export class ArtifactStore extends Context.Service<
+  ArtifactStore,
+  {
+    readonly putText: (
+      key: string,
+      body: string,
+      contentType: string,
+    ) => Effect.Effect<void, never, RuntimeContext>;
+    readonly getText: (key: string) => Effect.Effect<string | null, never, RuntimeContext>;
+  }
+>()("VideoFactory/ArtifactStore") {}
+
+/** メモリ上の実装（テスト用）。 */
+export const memoryArtifactStore = () => {
+  const objects = new Map<string, string>();
+  return Layer.succeed(ArtifactStore, {
+    putText: (key, body) => Effect.sync(() => void objects.set(key, body)),
+    getText: (key) => Effect.sync(() => objects.get(key) ?? null),
+  });
+};
+```
+
+注: テストでは `RuntimeContext` を提供しないため、テストが型エラーになる場合は、ポートのシグネチャから `RuntimeContext` を外す（R2 実装の側で、Layer 構築時に依存を解決する）。
+
+`packages/core/adapters/src/LogNotifier.ts`:
+```ts
+import { Notifier } from "@vf/domain/Production/Notifier";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+/** 通知をログに出すだけの実装。Discord 版はサブプロジェクト5で追加する。 */
+export const LogNotifier = Layer.succeed(Notifier, {
+  notify: (notice) =>
+    Effect.logInfo(`[${notice.kind}] ${notice.message}`).pipe(
+      Effect.annotateLogs({ runId: notice.runId }),
+    ),
+});
+```
+
+- [ ] **Step 5: テストが通ることを確認**
+
+Run: `pnpm --filter @vf/adapters test`
+Expected: PASS（5件）
+
+- [ ] **Step 6: コミット**
+
+```bash
+git add packages/core/adapters pnpm-lock.yaml
+git commit -m "feat(adapters): ArtifactStore ポート、ジョブ用の署名トークン、LogNotifier を追加"
+```
+
+---
+
+### Task 15: fx-daily ジャンルパック（コア項目）
+
+**Files:**
+- Create: `packages/genres/fx-daily/package.json`, `tsconfig.json`, `vitest.config.ts`, `src/fxDaily.ts`
+- Test: `packages/genres/fx-daily/test/fxDaily.test.ts`
+
+- [ ] **Step 1: パッケージ設定を作成**
+
+`packages/genres/fx-daily/package.json`:
+```json
+{
+  "name": "@vf/genre-fx-daily",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": { "./*": "./src/*.ts" },
+  "scripts": { "test": "vitest run" },
+  "dependencies": { "@vf/domain": "workspace:*", "effect": "catalog:" },
+  "devDependencies": { "@effect/vitest": "catalog:", "vitest": "catalog:" }
+}
+```
+
+`packages/genres/fx-daily/tsconfig.json`:
+```json
+{
+  "extends": "../../../tsconfig.base.json",
+  "include": ["src/**/*.ts", "test/**/*.ts", "vitest.config.ts"],
+  "references": [{ "path": "../../core/domain" }]
+}
+```
+
+`packages/genres/fx-daily/vitest.config.ts`:
+```ts
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({ test: { include: ["test/**/*.test.ts"] } });
+```
+
+- [ ] **Step 2: 失敗するテストを書く**
+
+`packages/genres/fx-daily/test/fxDaily.test.ts`:
+```ts
+import { describe, expect, it } from "@effect/vitest";
+import { GenrePack } from "@vf/domain/Pack/GenrePack";
+import { planEpisodeStart } from "@vf/domain/Schedule/planEpisodeStart";
+import * as Schema from "effect/Schema";
+import { fxDaily } from "../src/fxDaily.ts";
+
+describe("fx-daily", () => {
+  it("マニフェストがスキーマを満たす", () => {
+    expect(Schema.decodeUnknownSync(GenrePack)(fxDaily)).toEqual(fxDaily);
+  });
+
+  it("冬時間の平日は JST 07:30 に、直近24時間を対象に開始する", () => {
+    expect(planEpisodeStart(new Date("2026-12-24T22:30:00Z"), fxDaily)?.window).toEqual({
+      from: "2026-12-23T22:00:00.000Z",
+      to: "2026-12-24T22:00:00.000Z",
+    });
+  });
+});
+```
+
+- [ ] **Step 3: テストが失敗することを確認**
+
+Run: `pnpm install && pnpm --filter @vf/genre-fx-daily test`
+Expected: FAIL（`../src/fxDaily.ts` が見つからない）
+
+- [ ] **Step 4: 実装**
+
+`packages/genres/fx-daily/src/fxDaily.ts`:
+```ts
+import { PackId } from "@vf/domain/Episode/Episode.id";
+import type { GenrePack } from "@vf/domain/Pack/GenrePack";
+
+/** FX の朝の日次。NY クローズの30分後に、直近24時間を対象に開始する。 */
+export const fxDaily: GenrePack = {
+  id: PackId.make("fx-daily"),
+  locale: "ja-JP",
+  schedule: {
+    timeZone: "America/New_York",
+    time: "17:00",
+    weekdays: [1, 2, 3, 4, 5],
+    startAfterMinutes: 30,
+    maxDelayMinutes: 180,
+  },
+  window: { lookbackHours: 24 },
+  topicCount: 3,
+  settings: {
+    review: { gate: true, timeoutMinutes: 120, onTimeout: "reject", maxRevisions: 3 },
+    publishGate: false,
+    render: { deadlineMinutes: 60, maxAttempts: 2 },
+  },
+};
+```
+
+- [ ] **Step 5: テストが通ることを確認**
+
+Run: `pnpm --filter @vf/genre-fx-daily test`
+Expected: PASS（2件）
+
+- [ ] **Step 6: コミット**
+
+```bash
+git add packages/genres/fx-daily pnpm-lock.yaml
+git commit -m "feat(genre-fx-daily): FX 日次パックのコア項目を追加"
+```
+
+---
+
+### Task 16: pipeline アプリ（認証・cron・stub アダプタ）
+
+**Files:**
+- Create: `apps/pipeline/package.json`, `tsconfig.json`, `vitest.config.ts`
+- Create: `apps/pipeline/src/packs.ts`, `src/cron.ts`, `src/AccessAuth.ts`, `src/R2ArtifactStore.ts`, `src/StubStages.ts`
+- Test: `apps/pipeline/test/cron.test.ts`, `apps/pipeline/test/AccessAuth.test.ts`
+
+- [ ] **Step 1: パッケージ設定を作成**
+
+`apps/pipeline/package.json`:
+```json
+{
+  "name": "@vf/pipeline",
+  "private": true,
+  "type": "module",
+  "exports": { "./*": "./src/*.ts" },
+  "scripts": { "test": "vitest run" },
+  "dependencies": {
+    "@alchemy.run/cloudflare": "catalog:",
+    "@alchemy.run/domain": "catalog:",
+    "@vf/adapters": "workspace:*",
+    "@vf/domain": "workspace:*",
+    "@vf/genre-fx-daily": "workspace:*",
+    "alchemy": "catalog:",
+    "effect": "catalog:",
+    "jose": "catalog:"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "catalog:",
+    "@effect/vitest": "catalog:",
+    "vitest": "catalog:"
+  }
+}
+```
+
+`apps/pipeline/tsconfig.json`:
+```json
+{
+  "extends": "../../tsconfig.base.json",
+  "include": ["src/**/*.ts", "test/**/*.ts", "vitest.config.ts"],
+  "compilerOptions": { "lib": ["ESNext", "DOM"], "types": ["@cloudflare/workers-types"] },
+  "references": [
+    { "path": "../../packages/core/domain" },
+    { "path": "../../packages/core/adapters" },
+    { "path": "../../packages/genres/fx-daily" }
+  ]
+}
+```
+
+`apps/pipeline/vitest.config.ts`:
+```ts
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({ test: { include: ["test/**/*.test.ts"] } });
+```
+
+- [ ] **Step 2: 失敗するテストを書く**
+
+`apps/pipeline/test/cron.test.ts`:
+```ts
+import { describe, expect, it } from "@effect/vitest";
+import { plannedRequests } from "../src/cron.ts";
+
+describe("plannedRequests", () => {
+  it("開始すべきパックについて RequestEpisode の入力を作る", () => {
+    expect(plannedRequests(new Date("2026-12-24T22:30:00Z"))).toEqual([
+      {
+        runId: "fx-daily:2026-12-24",
+        packId: "fx-daily",
+        window: { from: "2026-12-23T22:00:00.000Z", to: "2026-12-24T22:00:00.000Z" },
+        settings: {
+          review: { gate: true, timeoutMinutes: 120, onTimeout: "reject", maxRevisions: 3 },
+          publishGate: false,
+          render: { deadlineMinutes: 60, maxAttempts: 2 },
+        },
+        trigger: "cron",
+      },
+    ]);
+  });
+
+  it("開始時刻でなければ空", () => {
+    expect(plannedRequests(new Date("2026-12-24T20:00:00Z"))).toEqual([]);
+  });
+});
+```
+
+`apps/pipeline/test/AccessAuth.test.ts`:
+```ts
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
+import { makeAccessVerifier } from "../src/AccessAuth.ts";
+
+const ISSUER = "https://example.cloudflareaccess.com";
+const AUD = "test-aud";
+
+const setup = async () => {
+  const { publicKey, privateKey } = await generateKeyPair("RS256");
+  const jwk = { ...(await exportJWK(publicKey)), kid: "k1", alg: "RS256" };
+  const verify = makeAccessVerifier({ issuer: ISSUER, audience: AUD, keys: createLocalJWKSet({ keys: [jwk] }) });
+  const sign = (claims: Record<string, unknown>, audience = AUD) =>
+    new SignJWT(claims)
+      .setProtectedHeader({ alg: "RS256", kid: "k1" })
+      .setIssuer(ISSUER)
+      .setAudience(audience)
+      .setExpirationTime("5m")
+      .sign(privateKey);
+  return { verify, sign };
+};
+
+describe("makeAccessVerifier", () => {
+  it.effect("正しい JWT ならメールアドレスを返す", () =>
+    Effect.gen(function* () {
+      const { verify, sign } = yield* Effect.promise(setup);
+      const token = yield* Effect.promise(() => sign({ email: "op@example.com" }));
+      expect(yield* verify(token)).toBe("op@example.com");
+    }),
+  );
+
+  it.effect("audience が違えば拒否する", () =>
+    Effect.gen(function* () {
+      const { verify, sign } = yield* Effect.promise(setup);
+      const token = yield* Effect.promise(() => sign({ email: "op@example.com" }, "other"));
+      expect(Exit.isFailure(yield* Effect.exit(verify(token)))).toBe(true);
+    }),
+  );
+});
+```
+
+- [ ] **Step 3: テストが失敗することを確認**
+
+Run: `pnpm install && pnpm --filter @vf/pipeline test`
+Expected: FAIL（`../src/cron.ts` が見つからない）
+
+- [ ] **Step 4: 実装（Worker 以外）**
+
+`apps/pipeline/src/packs.ts`:
+```ts
+import type { GenrePack } from "@vf/domain/Pack/GenrePack";
+import { fxDaily } from "@vf/genre-fx-daily/fxDaily";
+
+/** 有効なジャンルパック。追加はここに1行足す。 */
+export const packs: ReadonlyArray<GenrePack> = [fxDaily];
+```
+
+`apps/pipeline/src/cron.ts`:
+```ts
+import type { RequestEpisode } from "@vf/domain/Episode/RequestEpisode.command";
+import { planEpisodeStart } from "@vf/domain/Schedule/planEpisodeStart";
+import { packs } from "./packs.ts";
+
+type RequestInput = ConstructorParameters<typeof RequestEpisode>[0];
+
+/** いま開始すべき Episode の RequestEpisode 入力。cron は30分おきに呼ぶ。 */
+export const plannedRequests = (now: Date): ReadonlyArray<RequestInput> =>
+  packs.flatMap((pack) => {
+    const plan = planEpisodeStart(now, pack);
+    return plan === null
+      ? []
+      : [
+          {
+            runId: plan.runId,
+            packId: pack.id,
+            window: plan.window,
+            settings: pack.settings,
+            trigger: "cron" as const,
+          },
+        ];
+  });
+```
+
+`apps/pipeline/src/AccessAuth.ts`:
+```ts
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
+
+export class Unauthorized extends Schema.TaggedErrorClass<Unauthorized>()("Unauthorized", {}) {}
+
+export interface AccessVerifierOptions {
+  /** `https://<team>.cloudflareaccess.com` */
+  readonly issuer: string;
+  /** Access アプリケーションの AUD タグ。 */
+  readonly audience: string;
+  /** 省略時は issuer の公開鍵セットを取得する。 */
+  readonly keys?: JWTVerifyGetKey;
+}
+
+/** Cloudflare Access の JWT（`Cf-Access-Jwt-Assertion`）を検証し、操作者のメールアドレスを返す。 */
+export const makeAccessVerifier = (options: AccessVerifierOptions) => {
+  const keys = options.keys ?? createRemoteJWKSet(new URL(`${options.issuer}/cdn-cgi/access/certs`));
+  return (token: string) =>
+    Effect.tryPromise({
+      try: () => jwtVerify(token, keys, { issuer: options.issuer, audience: options.audience }),
+      catch: () => new Unauthorized(),
+    }).pipe(
+      Effect.flatMap(({ payload }) =>
+        typeof payload.email === "string" ? Effect.succeed(payload.email) : Effect.fail(new Unauthorized()),
+      ),
+    );
+};
+```
+
+`apps/pipeline/src/R2ArtifactStore.ts`:
+```ts
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import { ArtifactStore } from "@vf/adapters/ArtifactStore";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+/** 成果物を置く R2 バケット。 */
+export const Artifacts = Cloudflare.R2.Bucket("Artifacts");
+
+/** ArtifactStore の R2 実装。 */
+export const R2ArtifactStore = Layer.effect(
+  ArtifactStore,
+  Effect.gen(function* () {
+    const bucket = yield* Cloudflare.R2.ReadWriteBucket(Artifacts);
+    return {
+      putText: (key, body, contentType) =>
+        bucket.put(key, body, { httpMetadata: { contentType } }).pipe(Effect.orDie, Effect.asVoid),
+      getText: (key) =>
+        bucket.get(key).pipe(
+          Effect.flatMap((object) => (object === null ? Effect.succeed(null) : object.text())),
+          Effect.orDie,
+        ),
+    };
+  }),
+).pipe(Layer.provide(Cloudflare.R2.ReadWriteBucketBinding));
+```
+
+注: `bucket.put` の第2引数が string を受け付けない場合や、オプション名が違う場合は、`website/src/content/docs/cloudflare/data/r2.mdx` と `packages/cloudflare/src/R2/` の型定義に合わせる。
+
+`apps/pipeline/src/StubStages.ts`:
+```ts
+import { ArtifactStore } from "@vf/adapters/ArtifactStore";
+import { signJobToken } from "@vf/adapters/JobToken";
+import { Channel } from "@vf/domain/Production/Channel.external";
+import { Newsroom } from "@vf/domain/Production/Newsroom.external";
+import { Studio } from "@vf/domain/Production/Studio.external";
+import * as Config from "effect/Config";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
+
+/** プレースホルダの成果物を R2 に書き、その対応を返す（サブプロジェクト1の dev 用）。 */
+const placeholder = (runId: string, name: string, payload: unknown) =>
+  Effect.gen(function* () {
+    const store = yield* ArtifactStore;
+    const key = `runs/${runId}/${name.replace(".", "/")}.json`;
+    yield* store.putText(key, JSON.stringify({ stub: true, ...((payload as object) ?? {}) }), "application/json");
+    return { [name]: key };
+  });
+
+export const StubNewsroom = Newsroom.toLayer(
+  Effect.gen(function* () {
+    const store = yield* ArtifactStore;
+    const put = (runId: string, name: string, payload: unknown) =>
+      placeholder(runId, name, payload).pipe(Effect.provideService(ArtifactStore, store));
+    return {
+      collect: ({ runId, window }) => put(runId, "collect.items", { window }).pipe(Effect.map((artifacts) => ({ artifacts }))),
+      select: ({ runId }) => put(runId, "select.topics", {}).pipe(Effect.map((artifacts) => ({ artifacts }))),
+      write: ({ runId, revision, feedback }) =>
+        put(runId, `script.r${revision}`, { feedback }).pipe(Effect.map((artifacts) => ({ artifacts }))),
+    };
+  }),
+);
+
+export const StubStudio = Studio.toLayer(
+  Effect.gen(function* () {
+    const store = yield* ArtifactStore;
+    const secret = yield* Config.redacted("JOB_TOKEN_SECRET");
+    const put = (runId: string, name: string) =>
+      placeholder(runId, name, {}).pipe(Effect.provideService(ArtifactStore, store));
+    return {
+      narrate: ({ runId }) => put(runId, "voice.narration").pipe(Effect.map((artifacts) => ({ artifacts }))),
+      resolveVisuals: ({ runId }) => put(runId, "visuals.resolved").pipe(Effect.map((artifacts) => ({ artifacts }))),
+      // 本物のコンテナの代わりに、コールバックに使うトークンをログに出す（dev の E2E で手動で叩く）。
+      startRender: ({ runId, attempt, job, jobAttempt }) =>
+        signJobToken(Redacted.value(secret), {
+          runId,
+          attempt,
+          job,
+          jobAttempt,
+          exp: Math.floor(Date.now() / 1000) + 2 * 60 * 60,
+        }).pipe(
+          Effect.tap((token) => Effect.logInfo(`[stub render] callback token: ${token}`)),
+          Effect.as({}),
+        ),
+      package: ({ runId }) => put(runId, "package.metadata").pipe(Effect.map((artifacts) => ({ artifacts }))),
+    };
+  }),
+);
+
+export const StubChannel = Channel.toLayer(
+  Effect.gen(function* () {
+    const store = yield* ArtifactStore;
+    return {
+      publish: ({ runId }) =>
+        placeholder(runId, "publish.result", {}).pipe(
+          Effect.provideService(ArtifactStore, store),
+          Effect.map((artifacts) => ({ artifacts, videoIds: [`stub-${runId}`] })),
+        ),
+    };
+  }),
+);
+
+export const StubStages = Layer.mergeAll(StubNewsroom, StubStudio, StubChannel);
+```
+
+- [ ] **Step 5: テストが通ることを確認**
+
+Run: `pnpm --filter @vf/pipeline test`
+Expected: PASS（cron 2件、AccessAuth 2件）
+
+- [ ] **Step 6: コミット**
+
+```bash
+git add apps/pipeline pnpm-lock.yaml
+git commit -m "feat(pipeline): パックのレジストリ、cron の開始判定、Access 認証、R2 と stub のアダプタを追加"
+```
+
+---
+
+### Task 17: Worker とスタック定義
+
+**Files:**
+- Create: `apps/pipeline/src/PipelineWorker.ts`, `alchemy.run.ts`
+
+この Task は alchemy の Worker API に強く依存する。`packages/domain/skills/alchemy-domain/references/hosting.md` の `BankWorker` と「Plain HTTP and OpenAPI」の節、`website/src/content/docs/cloudflare/messaging/cron.mdx` を開いたうえで書くこと。
+
+- [ ] **Step 1: Worker を作成**
+
+`apps/pipeline/src/PipelineWorker.ts`:
+```ts
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as DomainCloudflare from "@alchemy.run/domain/Cloudflare";
+import * as DomainHttp from "@alchemy.run/domain/Http";
+import { verifyJobToken } from "@vf/adapters/JobToken";
+import { LogNotifier } from "@vf/adapters/LogNotifier";
+import { JobResult } from "@vf/domain/Episode/Values";
+import { JobsApi } from "@vf/domain/JobsApi.api";
+import { OperatorApi } from "@vf/domain/OperatorApi.api";
+import { VideoFactory, VideoFactoryHandlers } from "@vf/domain/VideoFactory.model";
+import * as Config from "effect/Config";
+import * as Effect from "effect/Effect";
+import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import * as Etag from "effect/http/Etag";
+import * as HttpPlatform from "effect/http/HttpPlatform";
+import * as HttpRouter from "effect/http/HttpRouter";
+import { HttpServerRequest } from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import { makeAccessVerifier } from "./AccessAuth.ts";
+import { plannedRequests } from "./cron.ts";
+import { R2ArtifactStore } from "./R2ArtifactStore.ts";
+import { StubStages } from "./StubStages.ts";
+
+const CallbackBody = Schema.Struct({ token: Schema.String, result: JobResult });
+
+/** 1つの Layer: ホストされたモデルと、それが要求する全アダプタ。 */
+const PipelineLive = VideoFactory.layer(VideoFactoryHandlers).pipe(
+  Layer.provide(Layer.mergeAll(StubStages, LogNotifier)),
+  Layer.provide(R2ArtifactStore),
+  Layer.provide(DomainCloudflare.layerDurableObjects()),
+);
+
+const OperatorHttp = DomainHttp.toHttpApi(OperatorApi, {
+  expose: [
+    "RequestEpisode",
+    "ApproveScript",
+    "RequestRevision",
+    "RejectEpisode",
+    "ApprovePublish",
+    "RetryEpisode",
+    "EpisodeStatus.get",
+  ],
+});
+
+export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
+  "PipelineWorker",
+  { main: import.meta.url },
+  Effect.gen(function* () {
+    const accessIssuer = yield* Config.string("ACCESS_ISSUER");
+    const accessAudience = yield* Config.string("ACCESS_AUD");
+    const jobSecret = yield* Config.redacted("JOB_TOKEN_SECRET");
+    const verifyOperator = makeAccessVerifier({ issuer: accessIssuer, audience: accessAudience });
+
+    // 30分おき: 開始すべき Episode を起動する（同じ runId は AlreadyRequested で冪等）。
+    yield* Cloudflare.Workers.cron("*/30 * * * *", (controller) =>
+      Effect.gen(function* () {
+        const client = yield* OperatorApi.clientInProcess;
+        for (const input of plannedRequests(new Date(controller.scheduledTime))) {
+          yield* client.RequestEpisode(input).pipe(
+            Effect.catchTag("AlreadyRequested", () => Effect.void),
+            Effect.tap(() => Effect.logInfo(`requested ${input.runId}`)),
+          );
+        }
+      }).pipe(Effect.scoped, Effect.catchCause((cause) => Effect.logError("cron failed", cause))),
+    );
+
+    const operatorApp = HttpApiBuilder.layer(OperatorHttp.api, { openapiPath: "/api/openapi.json" }).pipe(
+      Layer.provide(OperatorHttp.layer),
+      Layer.provide([HttpPlatform.layer, Etag.layer]),
+      HttpRouter.toHttpEffect,
+    );
+
+    return {
+      fetch: Effect.gen(function* () {
+        const request = yield* HttpServerRequest;
+        const path = new URL(request.url, "http://localhost").pathname;
+
+        // ジョブのコールバック: 署名トークンで認証する（Access の外）。
+        if (path === "/jobs/callback" && request.method === "POST") {
+          const body = yield* request.json.pipe(
+            Effect.flatMap(Schema.decodeUnknownEffect(CallbackBody)),
+            Effect.option,
+          );
+          if (body._tag === "None") return HttpServerResponse.text("bad request", { status: 400 });
+          const claims = yield* verifyJobToken(
+            Redacted.value(jobSecret),
+            body.value.token,
+            Math.floor(Date.now() / 1000),
+          ).pipe(Effect.option);
+          if (claims._tag === "None") return HttpServerResponse.text("unauthorized", { status: 401 });
+          const jobs = yield* JobsApi.clientInProcess;
+          yield* jobs.RecordJobResult({
+            runId: claims.value.runId as never,
+            attempt: claims.value.attempt,
+            job: claims.value.job,
+            jobAttempt: claims.value.jobAttempt,
+            result: body.value.result,
+          });
+          return HttpServerResponse.text("ok");
+        }
+
+        // 運用 API: Cloudflare Access の JWT を検証する。
+        if (path.startsWith("/api")) {
+          const token = request.headers["cf-access-jwt-assertion"];
+          if (typeof token !== "string") return HttpServerResponse.text("unauthorized", { status: 401 });
+          const operator = yield* verifyOperator(token).pipe(Effect.option);
+          if (operator._tag === "None") return HttpServerResponse.text("unauthorized", { status: 401 });
+          yield* Effect.annotateCurrentSpan("operator", operator.value);
+          return yield* operatorApp;
+        }
+
+        return HttpServerResponse.text("Not Found", { status: 404 });
+      }).pipe(Effect.scoped),
+    };
+  }).pipe(Effect.provide(Layer.mergeAll(PipelineLive, Cloudflare.Workers.CronEventSourceLive))),
+) {}
+```
+
+注（ベータ API との差分の扱い）:
+- `toHttpApi` が返す app に、運用 API のパスの接頭辞 `/api` を付ける方法は、`hosting.md` の「Plain HTTP and OpenAPI」の節と `packages/domain/src/Http.ts` の options（`prefix` など）を確認する。接頭辞を付けられない場合は、`/api` を外してリクエストを転送する。
+- `Config.string("ACCESS_ISSUER")` などがランタイムの env から読めない場合は、`examples/cloudflare-dev/src/EffectWorker.ts` の env の読み方に合わせる。
+- `runId: ... as never` は、ブランド型 `RunId` への変換。`RunId.make(claims.value.runId)` で書けるならそちらにする（`@vf/domain/Episode/Episode.id` を import する）。
+
+- [ ] **Step 2: スタックを作成**
+
+`alchemy.run.ts`:
+```ts
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as DomainCloudflare from "@alchemy.run/domain/Cloudflare";
+import PipelineWorker from "@vf/pipeline/PipelineWorker";
+import * as Alchemy from "alchemy";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+export default Alchemy.Stack(
+  "VideoFactory",
+  {
+    providers: Layer.mergeAll(Cloudflare.providers(), DomainCloudflare.providers()),
+    state: Cloudflare.state(),
+  },
+  Effect.gen(function* () {
+    const pipeline = yield* PipelineWorker;
+    return { url: pipeline.url.as<string>() };
+  }),
+);
+```
+
+注: Worker の env（`ACCESS_ISSUER` / `ACCESS_AUD` / `JOB_TOKEN_SECRET`）は、`examples/cloudflare-dev/alchemy.run.ts` の `MY_SECRET: Config.Redacted("MY_SECRET")` と同じ方法で、Worker の props の `env` に渡す。Worker を props で定義する形（Effect の init を別ファイルにする形）が必要な場合は、`examples/cloudflare-domain/packages/server/src/BankWorker.ts` と `alchemy.run.ts` の組み合わせに合わせて構成し直す。
+
+- [ ] **Step 3: 型チェックと全テスト**
+
+Run: `pnpm check`
+Expected: format・lint・型チェック・全テストが通る。
+
+- [ ] **Step 4: ローカルで起動して確認**
+
+Run: `ACCESS_ISSUER=https://example.cloudflareaccess.com ACCESS_AUD=dev JOB_TOKEN_SECRET=dev-secret pnpm dev`
+Expected: workerd 上で Worker が起動する。`curl -i http://localhost:<port>/api/openapi.json` が 401 を返す（Access の JWT が無いため）。
+
+- [ ] **Step 5: コミット**
+
+```bash
+git add apps/pipeline/src/PipelineWorker.ts alchemy.run.ts
+git commit -m "feat(pipeline): Worker（cron・運用 API・ジョブコールバック）とスタック定義を追加"
+```
+
+---
+
+### Task 18: dev への配備と spike 4 の E2E、spec の更新
+
+**Files:**
+- Modify: `docs/superpowers/specs/2026-12-28-video-factory-design.md`（§3.3、§5.4、§6.2、§11 の spike 4 の結果）
+- Create: `docs/runbooks/dev-e2e.md`
+
+この Task は Cloudflare アカウントに対する操作を含むので、ユーザーの立ち会いのもとで行う。
+
+- [ ] **Step 1: Cloudflare Access を設定（ダッシュボードで手動）**
+
+1. Zero Trust → Access → Applications → Add an application → Self-hosted。
+2. ドメインに、dev の Worker の `workers.dev` ホスト名を入れ、パスを `/api/*` にする。
+3. ポリシーで、運用者のメールアドレスだけを許可する。
+4. アプリケーションの **AUD タグ** と、チームドメイン（`https://<team>.cloudflareaccess.com`）を控える。
+
+- [ ] **Step 2: シークレットを設定して配備**
+
+```bash
+export ACCESS_ISSUER="https://<team>.cloudflareaccess.com"
+export ACCESS_AUD="<AUD タグ>"
+export JOB_TOKEN_SECRET="$(openssl rand -hex 32)"
+pnpm deploy --stage dev
+```
+Expected: 出力の `url` に Worker の URL が表示される。
+
+- [ ] **Step 3: E2E（spike 4）を実施し、runbook に記録**
+
+`docs/runbooks/dev-e2e.md` に次の手順と結果を記録する。ブラウザで Access にログインし、以降の API 呼び出しには `cloudflared access curl` か、ブラウザの開発者ツールから取得した `CF_Authorization` クッキーを使う。
+
+1. 手動で起動: `POST /api/RequestEpisode`（`runId: "fx-daily:<今日>"`, `trigger: "manual"`, `settings` は fx-daily と同じ値）
+2. `GET /api/EpisodeStatus.get` で `awaiting-review` になることを確認。
+3. `POST /api/ApproveScript`（`revision: 1`）。
+4. Worker のログ（`pnpm alchemy logs` またはダッシュボードの Workers Logs）から `[stub render] callback token:` の行を探してトークンを取得する。
+5. コールバック: `curl -X POST <url>/jobs/callback -d '{"token":"<token>","result":{"_tag":"Succeeded","artifacts":{"render.long":"runs/x/render/long.mp4"}}}'`
+6. `EpisodeStatus` が `published` になり、`videoIds` に `stub-<runId>` が入っていることを確認。
+7. R2 の `runs/<runId>/` 以下にプレースホルダの JSON が並んでいることを確認。
+8. cron: 次の NY クローズの30分後に `fx-daily:<取引日>` の Episode が自動で作られ、レビュー待ちになることを確認（翌日に確認してよい）。
+
+- [ ] **Step 4: spec を更新**
+
+`docs/superpowers/specs/2026-12-28-video-factory-design.md` に、この計画の冒頭「spec からの変更」の各項目を反映する。§6.2 の表はこの計画の Task 5 のコマンド一覧に置き換え、§11 の spike 4 に結果（成功 / 判明した制約）を追記する。
+
+- [ ] **Step 5: コミット**
+
+```bash
+git add docs/superpowers/specs/2026-12-28-video-factory-design.md docs/runbooks/dev-e2e.md
+git commit -m "docs: コア骨格の実装に合わせて spec を更新し、dev E2E の runbook を追加"
+```
+
+---
+
+## 完了条件
+
+- `pnpm check` が通る（format・lint・型チェック・全テスト）。
+- Story で、正常系（ゲート ON / OFF）、差し戻し、却下、レビューのタイムアウト（reject / approve）、差し戻しの上限、古い revision、ジョブの再試行・期限・古い結果・恒久的失敗、ステージの失敗とリトライ、RetryEpisode（自動・ステージ指定）、PublishGate、各コマンドの拒否が固定されている。
+- `Verify.aggregate(Episode)` が通る。
+- dev stage で、手動起動 → レビュー承認 → ジョブのコールバック → 公開記録まで通り、cron による自動起動も確認できている（spike 4）。
+- spec が実装に追従している。
