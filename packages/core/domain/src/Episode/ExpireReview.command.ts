@@ -6,11 +6,11 @@ import { EpisodeRejected, ScriptApproved } from "./SharedEvents.ts";
 export class ExpireReview extends Domain.Command(
   "ExpireReview",
   {
-    input: { runId: RunId, revision: Schema.Int },
+    input: { runId: RunId, attempt: Schema.Int, revision: Schema.Int },
     events: [EpisodeRejected, ScriptApproved],
   },
   {
     description:
-      "レビューの期限。まだその revision を待っていれば onTimeout に従う。予約して使うので拒否しない。",
+      "レビューの期限。まだその試行のその revision を待っていれば onTimeout に従う。予約して使うので拒否しない。",
   },
 ) {}

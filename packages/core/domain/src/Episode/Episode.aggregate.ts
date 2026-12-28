@@ -19,7 +19,7 @@ import {
 } from "./RequestRevision.command.ts";
 import { EpisodeRetried, NotFailed, RetryEpisode } from "./RetryEpisode.command.ts";
 import { EpisodeRejected, JobFinished, ScriptApproved } from "./SharedEvents.ts";
-import { nextStage, stagesBefore } from "./Stage.ts";
+import { nextStage, STAGES, stagesBefore } from "./Stage.ts";
 import { StaleRevision } from "./StaleRevision.rejection.ts";
 import { JobStarted, StartJob } from "./StartJob.command.ts";
 import { PublishApprovalRequested, SubmitForPublish } from "./SubmitForPublish.command.ts";
@@ -98,7 +98,10 @@ export class Episode extends Domain.Aggregate("Episode", {
         ? [new StageCompleted({ attempt: cmd.attempt, stage: cmd.stage, artifacts: cmd.artifacts })]
         : [],
     SubmitForReview: (s, cmd) =>
-      s._tag === "InProgress" && s.attempt === cmd.attempt && s.revision === cmd.revision
+      s._tag === "InProgress" &&
+      s.attempt === cmd.attempt &&
+      s.revision === cmd.revision &&
+      s.approvedRevision !== cmd.revision
         ? [
             new ScriptSubmittedForReview({
               attempt: s.attempt,
@@ -134,13 +137,17 @@ export class Episode extends Domain.Aggregate("Episode", {
       return [new EpisodeRejected({ attempt: s.attempt, reason: cmd.reason, by: cmd.by })];
     },
     ExpireReview: (s, cmd) => {
-      if (s._tag !== "AwaitingReview" || s.revision !== cmd.revision) return [];
+      if (s._tag !== "AwaitingReview" || s.attempt !== cmd.attempt || s.revision !== cmd.revision) {
+        return [];
+      }
       return s.settings.review.onTimeout === "reject"
         ? [new EpisodeRejected({ attempt: s.attempt, reason: "review timed out", by: "timeout" })]
         : [new ScriptApproved({ attempt: s.attempt, revision: s.revision, by: "timeout" })];
     },
+    // このサブプロジェクトのジョブは render だけなので、jobAttempt は1系列で数える。
+    // 2種類目のジョブを足すときは、ジョブごとに最後の jobAttempt を持つ。
     StartJob: (s, cmd) =>
-      s._tag === "InProgress" && s.attempt === cmd.attempt
+      s._tag === "InProgress" && s.attempt === cmd.attempt && cmd.jobAttempt > s.lastJobAttempt
         ? [
             new JobStarted({
               attempt: s.attempt,
@@ -173,7 +180,7 @@ export class Episode extends Domain.Aggregate("Episode", {
           ]
         : [],
     SubmitForPublish: (s, cmd) =>
-      s._tag === "InProgress" && s.attempt === cmd.attempt
+      s._tag === "InProgress" && s.attempt === cmd.attempt && !s.publishApproved
         ? [new PublishApprovalRequested({ attempt: s.attempt })]
         : [],
     ApprovePublish: (s, cmd) =>
@@ -190,7 +197,11 @@ export class Episode extends Domain.Aggregate("Episode", {
         : [],
     RetryEpisode: (s, cmd) => {
       if (s._tag !== "Failed") return new NotFailed();
-      const resumeFrom = cmd.fromStage ?? s.stage;
+      // 失敗したステージより後からは再開できない（その間のステージが抜けるため）。
+      const resumeFrom =
+        cmd.fromStage !== null && STAGES.indexOf(cmd.fromStage) < STAGES.indexOf(s.stage)
+          ? cmd.fromStage
+          : s.stage;
       const reusable = new Set(stagesBefore(resumeFrom));
       return [
         new EpisodeRetried({
@@ -215,6 +226,9 @@ export class Episode extends Domain.Aggregate("Episode", {
       revision: 1,
       completed: [],
       job: null,
+      approvedRevision: null,
+      publishApproved: false,
+      lastJobAttempt: 0,
       stage: "collect" as const,
     }),
     StageCompleted: (s, e) =>
@@ -231,7 +245,12 @@ export class Episode extends Domain.Aggregate("Episode", {
         : s,
     ScriptApproved: (s) =>
       s._tag === "AwaitingReview"
-        ? { ...progressOf(s), _tag: "InProgress" as const, stage: "script" as const }
+        ? {
+            ...progressOf(s),
+            _tag: "InProgress" as const,
+            stage: "script" as const,
+            approvedRevision: s.revision,
+          }
         : s,
     RevisionRequested: (s) =>
       s._tag === "AwaitingReview"
@@ -249,13 +268,20 @@ export class Episode extends Domain.Aggregate("Episode", {
       by: e.by,
     }),
     JobStarted: (s, e) =>
-      s._tag === "InProgress" ? { ...s, job: { job: e.job, jobAttempt: e.jobAttempt } } : s,
+      s._tag === "InProgress"
+        ? { ...s, job: { job: e.job, jobAttempt: e.jobAttempt }, lastJobAttempt: e.jobAttempt }
+        : s,
     JobFinished: (s) => (s._tag === "InProgress" ? { ...s, job: null } : s),
     PublishApprovalRequested: (s) =>
       s._tag === "InProgress" ? { ...progressOf(s), _tag: "AwaitingPublish" as const } : s,
     PublishApproved: (s) =>
       s._tag === "AwaitingPublish"
-        ? { ...progressOf(s), _tag: "InProgress" as const, stage: "publish" as const }
+        ? {
+            ...progressOf(s),
+            _tag: "InProgress" as const,
+            stage: "publish" as const,
+            publishApproved: true,
+          }
         : s,
     EpisodePublished: (_, e) => ({
       _tag: "Published" as const,
@@ -275,6 +301,9 @@ export class Episode extends Domain.Aggregate("Episode", {
       revision: e.revision,
       completed: e.completed,
       job: null,
+      approvedRevision: null,
+      publishApproved: false,
+      lastJobAttempt: 0,
       stage: e.resumeFrom,
     }),
   },
