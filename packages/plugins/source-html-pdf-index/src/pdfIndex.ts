@@ -18,8 +18,9 @@ export const extractPdfLinks = (
 ): Array<{ subject: string; url: string }> => {
   const seen = new Set<string>();
   const out: Array<{ subject: string; url: string }> = [];
-  for (const match of html.matchAll(/href="([^"]+)"/g)) {
-    const href = match[1];
+  for (const match of html.matchAll(/href\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    const raw = match[1] ?? match[2];
+    const href = raw?.replaceAll("&amp;", "&");
     if (href === undefined || !URL.canParse(href, baseUrl)) continue;
     const resolved = new URL(href, baseUrl);
     if (resolved.protocol !== "http:" && resolved.protocol !== "https:") continue;

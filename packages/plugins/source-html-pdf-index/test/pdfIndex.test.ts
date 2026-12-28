@@ -39,6 +39,17 @@ describe("extractPdfLinks", () => {
     ]);
   });
 
+  it("単引用符・= 前後の空白・大文字の HREF も拾い、&amp; を & に戻す", () => {
+    const html = `<a href='/assets/fx/v2/pdf/usd_1.pdf'><a href = "/assets/fx/v2/pdf/gbp_1.pdf"><a HREF="/assets/fx/v2/pdf/eur_1.pdf?a=1&amp;b=2">`;
+    expect(
+      extractPdfLinks(html, "https://www.example.co.jp/fx/wave/", new RegExp(PATTERN)),
+    ).toEqual([
+      { subject: "USD", url: "https://www.example.co.jp/assets/fx/v2/pdf/usd_1.pdf" },
+      { subject: "GBP", url: "https://www.example.co.jp/assets/fx/v2/pdf/gbp_1.pdf" },
+      { subject: "EUR", url: "https://www.example.co.jp/assets/fx/v2/pdf/eur_1.pdf?a=1&b=2" },
+    ]);
+  });
+
   it("http(s) 以外のリンクは捨てる", () => {
     const html = `<a href="javascript:void(0)//assets/fx/v2/pdf/usd_1.pdf"><a href="ftp://example.co.jp/assets/fx/v2/pdf/eur_1.pdf">`;
     expect(
