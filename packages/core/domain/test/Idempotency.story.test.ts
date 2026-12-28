@@ -3,10 +3,11 @@ import { describe, it } from "@effect/vitest";
 import * as Layer from "effect/Layer";
 import { PublishApproved } from "../src/Episode/ApprovePublish.command.ts";
 import { Episode } from "../src/Episode/Episode.aggregate.ts";
-import { PackId, RunId } from "../src/Episode/Episode.id.ts";
+import { PackId, RunId, sagaKeyOf } from "../src/Episode/Episode.id.ts";
 import type { EpisodeSettings } from "../src/Episode/EpisodeSettings.ts";
 import { ExpireReview } from "../src/Episode/ExpireReview.command.ts";
 import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
+import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
 import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
 import { EpisodeRequested } from "../src/Episode/RequestEpisode.command.ts";
 import { EpisodeRetried, RetryEpisode } from "../src/Episode/RetryEpisode.command.ts";
@@ -23,6 +24,7 @@ import {
 import { Channel } from "../src/Production/Channel.external.ts";
 import { Newsroom } from "../src/Production/Newsroom.external.ts";
 import { memoryNotifier } from "../src/Production/Notifier.ts";
+import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
 import { Studio } from "../src/Production/Studio.external.ts";
 import { VideoFactory, VideoFactoryHandlers } from "../src/VideoFactory.model.ts";
 
@@ -48,6 +50,7 @@ const requested = new EpisodeRequested({
 const completed = (attempt: number, stage: "collect" | "select" | "script") =>
   new StageCompleted({ attempt, stage, artifacts: { [`${stage}.out`]: `runs/${stage}.json` } });
 const candidate = { "script.text": "runs/script.json" };
+const ttsDown = new StageFailure({ reason: "tts down", transient: false });
 
 describe("Episode の冪等性", () => {
   it.effect("公開の承認後に SubmitForPublish が再実行されても何もしない", () =>
@@ -183,6 +186,11 @@ describe("Episode の冪等性", () => {
           ],
         }),
       ),
+      // 再試行で ProduceEpisode が voice から再開する。ここでは失敗させて run を終わらせる。
+      Story.call(Studio.narrate, { runId: RUN }),
+      Story.fail(Studio.narrate, ttsDown),
+      Story.then(episode, new EpisodeFailed({ attempt: 2, stage: "voice", reason: "tts down" })),
+      Story.saga(ProduceEpisode, sagaKeyOf(RUN, 2), { _tag: "Rejected", rejection: ttsDown }),
     ),
   );
 });
