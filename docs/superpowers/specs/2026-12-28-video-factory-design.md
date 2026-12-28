@@ -1,0 +1,332 @@
+# video-factory 全体設計
+
+- 日付: 2026-12-28
+- ステータス: 設計承認済み（実装前）
+- 前身: `YamaguchiKoki/video-factory-old`（AWS Step Functions + 対話形式ラジオ）
+
+## 1. 目的とスコープ
+
+ニュースを収集し、1人のナレーターが視聴者に語りかける形式の YouTube 動画を自動生成するパイプライン。
+最初のジャンルは FX（主要通貨ペアのニュース + 実際の値動きチャート）だが、ファッション・美術など
+全く異なるジャンルを **ジャンルパック** の追加だけで作れることを設計目標とする。
+
+### 1.1 1回の実行で出力するもの
+
+| 出力 | 内容 |
+|---|---|
+| 本編動画 | 16:9、10〜15分 |
+| ショート動画 | 9:16、60秒以内。本編の切り抜きではなく専用台本から生成 |
+| YouTube メタデータ | タイトル、概要欄（出典リンク付き）、固定コメント、サムネイル |
+| 公開 | YouTube Data API による本編・ショートの予約投稿 |
+
+### 1.2 番組フォーマット（全ジャンル共通・コア固定）
+
+```
+挨拶 → トピック外観 → トピック×3 [前提 → 詳細 → 深掘り] → クロージング
+```
+
+ジャンルパックはフォーマットを変更できない。語り口（persona、フェーズごとのプロンプト）のみ調整できる。
+
+### 1.3 非スコープ
+
+- 対話形式（複数話者）
+- 単語単位の音声・映像同期（同期粒度は発話の開始。§4.3）
+- FX 以外のジャンルパックの実装（構造上の対応のみ）
+
+## 2. 技術スタック
+
+| 項目 | 採用 | 備考 |
+|---|---|---|
+| ドメインモデル〜IaC | alchemy v2（Effect） | `v2.0.0-beta.88` 時点。バージョン固定し、破壊的変更への追従コストを前提とする |
+| 実行基盤 | Cloudflare（Workers Paid） | Workers、Durable Objects（Domain/Saga）、R2、Containers、Cron Triggers、Static Assets |
+| LLM | Claude API（Anthropic 直接） | 台本本文は上位モデル、候補生成・分類は軽量モデル。モデル名・価格は実装時に公式ドキュメントで確認 |
+| TTS | Google Cloud Text-to-Speech（Chirp 3 HD、ja-JP） | 想定使用量は月約15万字で無料枠（月100万字）内。料金は実装前に公式ページで再確認 |
+| レンダラ | Remotion（Cloudflare Containers 上） | Renderer ポートの1実装。Cloudflare 外の実装への差し替えを許容する |
+| パッケージ管理 | pnpm（monorepo） | |
+| Lint / Format | oxlint / oxfmt | |
+| テスト | `@effect/vitest`、alchemy Domain の Story | |
+
+## 3. アーキテクチャ
+
+### 3.1 中心概念
+
+1本の動画制作 = 1つの **`ProduceEpisode` Saga**（alchemy Domain）。
+
+- **Episode 集約**（キー: `runId`）: 制作の状態・各ステージの成果物の R2 キー・公開済み videoId を記録する。
+- **Saga**: ステージを `Activity` として順に実行する。各 Activity の結果は永続化され、中断・失敗後は最後に完了したステップの次から再開する。
+- **待機**: レビューゲートと長時間ジョブの完了待ちは `DurableDeferred` + `signal` で実装する。待機中は計算資源を消費しない。
+- **ExternalSystem**: 外部とのやり取り（ニュース取得、LLM、TTS、レンダリング、YouTube 等）はモデル側の言葉でポートとして宣言し、実装は Layer で与える。
+
+### 3.2 ステージ
+
+```
+Cron Trigger（パックの schedule）
+  │ StartEpisode(pack, window)
+  ▼
+Episode 集約 ── EpisodeRequested ──▶ Policy が Saga を起動
+  ▼
+ProduceEpisode Saga
+  1. Collect         NewsSource（role=news）で記事収集 / SignalProvider でシグナル収集
+  2. Select          トピック3件をハイブリッド選定
+  3. Script          本編・ショートの台本 + ビジュアル指示 + ScriptLint
+  ⏸ ReviewGate       DurableDeferred（パック設定で無効化可）
+  4. Voice           Narrator で音声合成（発話単位キャッシュ）
+  5. ResolveVisuals  ビジュアル指示を実データに解決
+  6. Render          本編・ショートのレンダリングジョブ起動 → 完了 signal を待つ
+  7. Package         タイトル・概要欄・固定コメント・サムネイル
+  ⏸ PublishGate      DurableDeferred（任意。既定は無効）
+  8. Publish         YouTube へ予約アップロード
+```
+
+長時間ジョブ（Render、コンテナ上の ResolveVisuals）は、Activity がジョブを起動して即座に返り、
+Saga はジョブからの完了 signal を `DurableDeferred` で待つ。20〜40分の処理を1つの Activity でブロックしない。
+
+### 3.3 ポート（ExternalSystem）一覧
+
+| ポート | 責務 | 初期実装 |
+|---|---|---|
+| `NewsSource` | 対象期間の記事を `NewsItem` に正規化して返す | `source-rss`、`source-html-pdf-index` |
+| `SignalProvider` | 候補シグナル（対象・時刻・強度）を返す | `signal-fx-price-move` |
+| `VisualResolver` | ビジュアル指示を描画用データに解決する | 各 `visual-*` プラグインの `resolve` |
+| `Writer` | トピック候補生成・台本生成など LLM 呼び出し | Claude API |
+| `Narrator` | 発話列を音声と長さに変換する | Google Cloud TTS |
+| `Renderer` | タイムラインから mp4 を生成する | `apps/renderer`（Remotion on Containers） |
+| `Thumbnailer` | 背景 + テキスト合成でサムネイルを生成する | renderer の静止画出力 |
+| `Publisher` | 予約投稿・非公開化 | YouTube Data API |
+| `Notifier` | レビュー待ち・失敗・公開完了の通知 | Discord Webhook（仮定） |
+| `ArtifactStore` | 成果物の保存・取得 | R2 |
+
+### 3.4 Cloudflare リソース
+
+| リソース | 用途 |
+|---|---|
+| Worker（`apps/pipeline`） | Domain のホスト、Cron、レビュー UI（Static Assets）、Layer の組み立て |
+| Durable Objects | Episode 集約・Saga run（alchemy Domain が管理） |
+| R2 | 成果物（`runs/{runId}/...`）、TTS キャッシュ、市場データキャッシュ |
+| Containers（`apps/renderer`） | `/render`（Remotion）、暫定の `/resolve`（Node 依存のビジュアル解決） |
+| Cron Triggers | パックの schedule による起動 |
+| Secrets | Anthropic / Google / YouTube OAuth リフレッシュトークン / Discord Webhook |
+
+Containers の上限（2026-12 時点）: 定義済み最大 `standard-4`（4 vCPU / 12 GiB / 20 GB）、カスタムで最大 8 vCPU / 24 GiB / 40 GB。
+
+## 4. ジャンルパックとステージ間の契約
+
+### 4.1 ジャンルパックのマニフェスト
+
+```ts
+GenrePack {
+  id: "fx-daily",
+  locale: "ja-JP",
+  schedule: "0 22 * * 1-5",                 // UTC（JST 07:00、平日）
+  window: { anchor: "ny-close", lookback: "24h" },
+  topicCount: 3,
+  sources: [
+    rss({ name: "investingLive", role: "news", urls: ["https://investinglive.com/feed/news/", "https://investinglive.com/feed/centralbank/"] }),
+    rss({ name: "ZeroHedge", role: "news", urls: ["https://www.zerohedge.com/fullrss2.xml"] }),
+    htmlPdfIndex({ name: "FX Wave", role: "context", url: "https://www.matsui.co.jp/fx/market/fx_wave/" }),
+  ],
+  signals: [ fxPriceMove({ pairs: ["EURUSD", "USDJPY", "GBPUSD", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD", "EURJPY", "GBPJPY"], spikeThreshold }) ],
+  visuals: [ priceChart(), eventMarker(), headlineCard(), keyNumber() ],
+  fallbackVisual: "headline-card",
+  scoring: { newsWeight, signalWeight, recencyWeight, diversity },
+  persona: { name, tone, glossary, phasePrompts: { premise, detail, deepDive } },
+  review: { gate: true, timeout: "3h", onTimeout: "reject" },
+  publish: { youtube: { channel, privacy, publishAt: "07:30 JST" }, thumbnailStyle, descriptionTemplate },
+}
+```
+
+- 実行時の引数で `window` を上書きできる（パックの値は既定値）。
+- `review.onTimeout` の既定は `reject`（誤情報の自動公開を防ぐ）。`approve` も設定できる。
+
+### 4.2 ソースの役割（role）
+
+| role | 扱い | FX での例 |
+|---|---|---|
+| `news` | Collect の対象。トピック候補を生む | investingLive、ZeroHedge |
+| `context` | 候補を生まない。Script で関連トピックの背景資料として LLM に渡す。期間は「最新号」単位 | FX Wave（日本語の週次 PDF。Claude API に PDF のまま渡す） |
+
+### 4.3 成果物（R2: `runs/{runId}/`）
+
+| ステージ | 成果物 | 内容 |
+|---|---|---|
+| Collect | `items.json`、`signals.json`、`context.json` | 記事（id、ソース、URL、日時、本文、言語）とソース別取得状況 / シグナル（id、種別、対象、時刻、強度、payload） / context 資料の参照 |
+| Select | `topics.json` | 3トピック（参照記事 id・シグナル id、対象、時間範囲、切り口、スコア内訳） |
+| Script | `script.json`、`short-script.json`、`lint.json` | §4.4 / ScriptLint 結果 |
+| Voice | `narration.wav`、`narration.json`（本編・ショート別） | 発話 id ごとの開始位置・長さ（ms） |
+| ResolveVisuals | `visuals.json` | scene・cue ごとの解決済みデータ、フォールバック記録 |
+| Render | `long.mp4`、`short.mp4` | |
+| Package | `metadata.json`、`thumbnail.png` | |
+| Publish | `publish.json` | videoId、予約時刻 |
+
+### 4.4 台本スキーマ
+
+```ts
+Script {
+  title,
+  topics: TopicRef[3],
+  sections: [ Greeting, Overview, TopicSection, TopicSection, TopicSection, Closing ]
+}
+TopicSection { topicId, blocks: [Block<"premise">, Block<"detail">, Block<"deepDive">] }
+Block        { phase, scene: Visual, utterances: Utterance[] }
+Utterance    { id, text, reading?, cues: Cue[] }
+
+Visual = パックで有効なビジュアル種別の判別共用体
+  例: { kind: "price-chart", pair: "EURUSD", tf: "M5", range: { from, to } }
+Cue    = パックで有効なキュー種別の判別共用体
+  例: { kind: "event-marker", at: "2026-12-27T13:30Z", label: "米CPI" }
+```
+
+挨拶・外観・クロージングも `Block` と同じ形（scene + utterances）を持つ。ショート台本は
+`hook → 1トピック（要約） → CTA` の固定構造で、同じ `Block` / `Utterance` 型を使う。
+
+**原則**
+
+1. 指示はフレームや秒で書かない。「どの発話か」と「ドメイン参照（市場時刻など）」だけを書く。秒・フレームは Voice 後に決まる。
+2. 同期粒度は **発話の開始**。cue は所属する発話の開始時に出現する。台本生成時に「1発話 ≒ 1文」に区切らせる。
+3. 台本スキーマはパックごとに生成する。有効なビジュアル種別のスキーマだけの共用体を LLM の構造化出力に渡す。
+4. ビジュアル種別 = `schema` + `resolve` + `component` の組。`resolve` は Worker/コンテナ側、`component` は renderer 側で import する。
+
+## 5. ステージ詳細
+
+### 5.1 Collect（決定的処理）
+
+- `NewsSource` は対象期間内の記事を `NewsItem` に正規化する。記事 id は正規化 URL のハッシュ。ソース横断の重複は URL と見出し類似度で除去する。
+- ZeroHedge のように対象外の話題を含むソースは、Select の候補生成で関連度により除外する。
+- `signal-fx-price-move` はペアごとに次の2種類を出す。
+  - 期間全体の変動率
+  - 急変イベント（M5 足で閾値超えの値幅。発生時刻を必ず持つ）
+- 一部ソースの失敗・0件は続行し、ソース別取得状況を記録する。**全 news ソースが失敗した場合のみ** Saga を失敗させる。
+- `context` ソースは最新号を取得し参照を記録する（本文の解釈は Script で行う）。
+
+### 5.2 Select（ハイブリッド選定）
+
+1. **候補生成（LLM）**: 記事群を「出来事」単位にクラスタリングし、関連対象と想定時刻、ニュース重要度を付与する。
+2. **紐づけ（決定的）**: 候補とシグナルを対象・時刻の近さで結びつける。記事と結びつかない急変イベントは「理由不明の急変」候補として追加する。
+3. **スコアリング（決定的）**: ニュース重要度 × 値動き強度 × 鮮度（重みはパック設定）。
+4. **選定（決定的）**: 上位から `topicCount` 件。同一対象への偏りを避ける多様性制約を適用する。
+
+スコア内訳は `topics.json` に保存し、レビュー時に選定理由を確認できるようにする。
+
+### 5.3 Script（LLM + 決定的検証）
+
+- 2段階生成: (1) 構成（トピックごとの要点、フェーズごとの scene 選択） → (2) 本文（発話・cue）。
+- persona・phasePrompts・glossary・関連する context 資料を注入する。ソースは英語/日本語、台本は日本語。
+- 構造化出力はスキーマ検証 + リトライの共通ヘルパーに一本化する（旧版の `finishReason` 未確認による黙った `undefined`、`$schema` ラップ事故への対策）。
+- **ScriptLint**（決定的）。違反時は違反内容を添えて再生成（上限回数あり）。上限到達時は警告付きでレビューへ回す。
+  - cue の `at` が対象期間内にあり、対応するシグナルまたは記事が存在する
+  - scene の対象・時間足がトピックの対象と整合する
+  - 本文中の数値（レート・変動幅）がシグナル値と大きく乖離しない
+  - 1発話の文字数上限、フォーマット構造の充足
+  - ソース本文との長い逐語一致がない（引用は短く、出典を明記。FX Wave・ZeroHedge の著作権への配慮）
+
+### 5.4 ReviewGate
+
+- 管理 UI（`apps/pipeline` の Static Assets）でトピック・台本・lint 結果を表示する。
+- 操作: **承認** / **差し戻し**（コメント付き。同じ Saga 内で Script のみ再実行、Collect・Select の結果は再利用） / **却下**。
+- `review.timeout` 経過時は `review.onTimeout` に従う（既定 `reject`）。
+- ゲート無効時は即時に承認扱いで進む。
+
+### 5.5 Voice
+
+- `Narrator` は発話列から発話ごとの音声と長さを返す。結合とフェーズ境界の無音挿入はコア側で行う。
+- 読み替え（`EURUSD` → 「ユーロドル」、`FOMC` など）はパックの glossary で行う。
+- 発話単位キャッシュ: キー = hash(text, reading, voice, params)。R2 に保存し、差し戻し時は変更された発話のみ再合成する。
+
+### 5.6 ResolveVisuals
+
+- 台本中の全 scene・cue について各ビジュアル種別の `resolve` を呼ぶ。同一 (pair, tf, range) の取得はまとめる。
+- `price-chart` は dukascopy から OHLC を取得する。取得結果は R2 にキャッシュする。
+- 実行場所は暫定で `apps/renderer` の `/resolve`（spike 2 の結果で pipeline に移す）。
+- 解決失敗した scene はパックの `fallbackVisual` に置換し警告を記録する。動画全体は止めない。
+
+### 5.7 Render
+
+- **タイムライン構築**は純粋関数（`core/domain`）。
+  - 入力: 台本、音声タイミング、解決済みビジュアル、レイアウト（16:9 / 9:16）
+  - 出力: フレーム単位のトラック（scene 区間、cue の出現・消滅、字幕）
+- `Renderer` はタイムラインを受け取り mp4 を返す。入出力は R2 経由、完了時に Saga へ signal を送る。
+- 本編とショートは同じパイプラインで、レイアウトのみ異なる。
+
+### 5.8 Package
+
+- 概要欄の出典リンクは `items.json` / `context.json` から機械的に生成する。
+- サムネイルは「背景 + テキスト合成」の2段構成。FX では主役ペアのチャートを背景にし、画像生成モデルは必須としない。
+- フォントは renderer イメージに同梱し、実行環境（コンテナ）上で登録成功を検証する（macOS での確認は本番の証拠にならない）。
+
+### 5.9 Publish
+
+- YouTube Data API で本編・ショートを予約投稿する。
+- videoId を Episode 集約に記録し、同一 runId での二重アップロードを防ぐ（冪等）。
+- アップロード後の失敗に対する補償は「非公開に戻す」。
+
+## 6. リポジトリ構成
+
+```
+apps/                         デプロイ単位（組み立てのみ。ロジックを持たない）
+  pipeline/                   Worker：Domain ホスト、Cron、レビュー UI、Layer の組み立て
+  renderer/                   コンテナ：/render（Remotion）、暫定 /resolve
+                              ローカルの Remotion Studio とフィクスチャ
+packages/
+  core/
+    domain/                   Episode、Saga、ポート、番組フォーマット、
+                              純粋ロジック（スコアリング、紐づけ、ScriptLint、タイムライン構築）
+    adapters/                 ジャンル非依存の Layer：Claude、Google TTS、YouTube、R2、Discord
+  plugins/                    ジャンル横断で再利用する部品（部品ごとに1パッケージ）
+    source-rss/
+    source-html-pdf-index/
+    signal-fx-price-move/
+    visual-price-chart/       exports: ./resolve, ./component
+    visual-event-marker/
+    visual-headline-card/
+    visual-key-number/
+  genres/
+    fx-daily/                 マニフェスト、persona、glossary
+alchemy.run.ts                スタック定義（stage: dev / prod）
+```
+
+**依存の向き**: `apps → genres → plugins → core/domain`、`apps → core/adapters → core/domain`。
+`core/domain` は他のどのパッケージにも依存しない。パッケージの依存宣言と oxlint の import 制限で機械的に強制する。
+
+## 7. エラー処理
+
+- ポートごとに型付きエラーを宣言し、**一時的失敗**（レート制限、5xx、タイムアウト）と **恒久的失敗**（認証、スキーマ違反、残高・クレジット不足）を区別する。リトライは一時的失敗のみ、Activity 単位で上限を設ける。
+- 外部サービスの課金・クレジット切れが別種のエラー（例: TypeError）として表面化する既知の事例があるため、アダプタでエラーを分類し恒久的失敗として扱う。
+- **劣化して続行**: 一部ソースの失敗、ビジュアル解決失敗（フォールバック）、ScriptLint 警告。いずれも記録する。
+- それ以外の失敗は Episode を `Failed(stage, reason)` にし、Notifier で通知する。成果物が残るため、該当ステージから再開できる。
+
+## 8. ローカル開発
+
+- `apps/renderer` で Remotion Studio を起動し、`fixtures/` の成果物一式（`script.json`、`narration.json`、`narration.wav`、`visuals.json`）を読み込む。
+- 実 run の成果物を R2 から `fixtures/` に取得するコマンドを用意する。
+- タイムライン構築は純粋関数のため、Studio の表示と本番レンダリングは一致する。
+- ビジュアル種別ごとに単体コンポジションを用意し、部品単独で調整できるようにする。
+- 市場データ・TTS はキャッシュ経由で、ネットワークなしで再描画できる。
+
+## 9. テスト
+
+| 層 | 対象 | 方法 |
+|---|---|---|
+| Story | Saga 全体：ゲート ON/OFF、差し戻し→再生成、レビュータイムアウト、全ソース失敗、ビジュアルのフォールバック、Publish の冪等性 | 全ポートを Story で応答し、メモリ上で実行 |
+| 純粋ロジック | スコアリング、紐づけ、重複除去、ScriptLint、タイムライン構築 | 単体テスト + プロパティベーステスト（例：cue は必ず所属発話の区間内に出現する） |
+| プラグイン契約 | RSS・FX Wave HTML のパース、dukascopy の正規化 | 記録したフィクスチャ |
+| ビジュアル | 種別ごとのコンポジション | Remotion Studio で目視、必要に応じ静止フレームのスナップショット |
+| 実環境 | dev stage で1日分の run | 手動 E2E（spike 確認を兼ねる） |
+
+## 10. 事前検証（spike）
+
+実装計画の最初に行う。結果により該当箇所の設計を更新する。
+
+1. **Containers 上の Remotion レンダリング**: 15分・1080p の所要時間と安定性。1ジョブの最大実行時間はドキュメントに記載がないため実測する。不可なら Renderer を Cloudflare 外の実装に差し替える。
+2. **`dukascopy-node` の workerd 動作**: 動作すれば `/resolve` を `apps/pipeline` に移す。
+3. **investingLive RSS の取得条件**: ルートの `/feed` は 403。カテゴリ別フィード（`/feed/news/` 等）と UA の条件を確認する。
+4. **alchemy v2 beta の組み合わせ**: Domain（集約 + Saga + DurableDeferred）、Containers、R2、Cron を1スタックで動かせること。
+
+## 11. サブプロジェクト分割
+
+本 spec は全体アーキテクチャと各境界の契約を確定する。実装は以下の順で、それぞれ spec → 計画 → 実装を回す。
+
+1. **コア骨格**: monorepo、`core/domain`（Episode、Saga、ポート、スキーマ）、成果物ストア、レビューゲート、ジャンルパック読み込み、spike 4
+2. **コンテンツ**: Collect → Select → Script（`source-*`、`signal-fx-price-move`、ScriptLint、Writer アダプタ）、spike 3
+3. **音声**: Narrator アダプタ、キャッシュ、タイミング確定
+4. **映像**: ResolveVisuals、`visual-*`、タイムライン構築、`apps/renderer`、ショート、spike 1・2
+5. **配信**: Package（メタデータ、サムネイル）、Publisher、PublishGate、Notifier
