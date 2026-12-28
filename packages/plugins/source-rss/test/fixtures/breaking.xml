@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Example Breaking News Feed</title>
+    <item>
+      <title><![CDATA[Fed's Example says rates "may stay" higher]]></title>
+      <pubDate>Mon, 28 Dec 2026 14:35:41 GMT</pubDate>
+      <dc:creator><![CDATA[Reporter One]]></dc:creator>
+      <guid isPermaLink="true">https://news.example.com/news/fed-example-rates/</guid>
+      <link>https://news.example.com/news/fed-example-rates/?utm_source=rss</link>
+      <description>
+        <![CDATA[
+          <p>The official said <b>inflation</b> remains sticky.</p><p>Markets &amp; traders reacted.</p>
+        ]]>
+      </description>
+    </item>
+    <item>
+      <title><![CDATA[Item without a link]]></title>
+      <pubDate>Mon, 28 Dec 2026 13:00:00 GMT</pubDate>
+      <description><![CDATA[<p>ignored</p>]]></description>
+    </item>
+    <item>
+      <title><![CDATA[Item with a relative link]]></title>
+      <pubDate>Mon, 28 Dec 2026 12:00:00 GMT</pubDate>
+      <link>/news/relative/</link>
+      <description><![CDATA[<p>ignored</p>]]></description>
+    </item>
+    <item>
+      <title><![CDATA[Item with a broken date]]></title>
+      <pubDate>not a date</pubDate>
+      <link>https://news.example.com/news/broken-date/</link>
+      <description><![CDATA[<p>ignored</p>]]></description>
+    </item>
+  </channel>
+</rss>
