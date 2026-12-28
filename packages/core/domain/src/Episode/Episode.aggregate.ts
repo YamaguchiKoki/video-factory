@@ -1,6 +1,7 @@
 import * as Domain from "@alchemy.run/domain";
 import { ApproveScript } from "./ApproveScript.command.ts";
 import { ApprovePublish, NotAwaitingPublish, PublishApproved } from "./ApprovePublish.command.ts";
+import { BeginPublish, PublishStarted } from "./BeginPublish.command.ts";
 import { RunId } from "./Episode.id.ts";
 import { EpisodeState, isActive, progressOf } from "./EpisodeState.ts";
 import { ExpireJob } from "./ExpireJob.command.ts";
@@ -74,6 +75,7 @@ export class Episode extends Domain.Aggregate("Episode", {
     ExpireJob,
     SubmitForPublish,
     ApprovePublish,
+    BeginPublish,
     RecordPublished,
     MarkFailed,
     RetryEpisode,
@@ -187,6 +189,13 @@ export class Episode extends Domain.Aggregate("Episode", {
       s._tag !== "AwaitingPublish"
         ? new NotAwaitingPublish()
         : [new PublishApproved({ attempt: s.attempt, by: cmd.by })],
+    // 却下と公開の競合をここで決める。再実行されても同じ答えになるよう、状態は変えない。
+    BeginPublish: (s, cmd) =>
+      s._tag === "InProgress" &&
+      s.attempt === cmd.attempt &&
+      (!s.settings.publishGate || s.publishApproved)
+        ? [new PublishStarted({ attempt: cmd.attempt })]
+        : [],
     RecordPublished: (s, cmd) =>
       s._tag === "InProgress" && s.attempt === cmd.attempt
         ? [new EpisodePublished({ attempt: cmd.attempt, videoIds: cmd.videoIds })]
@@ -283,6 +292,7 @@ export class Episode extends Domain.Aggregate("Episode", {
             publishApproved: true,
           }
         : s,
+    PublishStarted: (s) => s,
     EpisodePublished: (_, e) => ({
       _tag: "Published" as const,
       attempt: e.attempt,

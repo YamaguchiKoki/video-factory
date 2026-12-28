@@ -1,4 +1,5 @@
 import { Story } from "@alchemy.run/domain/Story";
+import { PublishStarted } from "../src/Episode/BeginPublish.command.ts";
 import { EpisodePublished } from "../src/Episode/RecordPublished.command.ts";
 import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
 import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
@@ -102,6 +103,7 @@ export const packageAndPublish = (attempt: number) => [
 ];
 
 export const publish = (attempt: number) => [
+  Story.then(ep, new PublishStarted({ attempt })),
   Story.call(Channel.publish, { runId: RUN }),
   Story.succeed(Channel.publish, { artifacts: ART.publish, videoIds: ["yt-long", "yt-short"] }),
   Story.then(ep, new EpisodePublished({ attempt, videoIds: ["yt-long", "yt-short"] })),

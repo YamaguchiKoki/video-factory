@@ -1,5 +1,5 @@
 import * as Domain from "@alchemy.run/domain";
-import type * as Cause from "effect/Cause";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
@@ -8,6 +8,7 @@ import { Channel } from "../Production/Channel.external.ts";
 import { Newsroom } from "../Production/Newsroom.external.ts";
 import { StageFailure } from "../Production/StageFailure.rejection.ts";
 import { Studio } from "../Production/Studio.external.ts";
+import { BeginPublish } from "./BeginPublish.command.ts";
 import { Episode } from "./Episode.aggregate.ts";
 import { PackId, RunId, SagaKey } from "./Episode.id.ts";
 import { EpisodeSettings } from "./EpisodeSettings.ts";
@@ -63,11 +64,20 @@ export class ProduceEpisode extends Domain.Saga(
 /** run が受け取る値（キーと input）。toLayer は handler の引数に型を付けないので明示する。 */
 type ProduceEpisodeRun = typeof ProduceEpisode.workflow.payloadSchema.Type;
 
+/** Episode に記録する失敗の理由。"interrupted" は中断だけで終わったときに限る。 */
 const reasonOf = (cause: Cause.Cause<unknown>): string => {
-  const failure = cause.reasons.find((reason) => reason._tag === "Fail");
-  const error =
-    failure?._tag === "Fail" ? (failure.error as { readonly _tag?: string }) : undefined;
-  return error?._tag === "StageFailure" ? (error as StageFailure).reason : "interrupted";
+  const failure = cause.reasons.find(Cause.isFailReason);
+  if (failure !== undefined) {
+    const error = failure.error as { readonly _tag?: string };
+    return error?._tag === "StageFailure"
+      ? (error as StageFailure).reason
+      : `failed: ${error?._tag ?? String(failure.error)}`;
+  }
+  const defect = cause.reasons.find(Cause.isDieReason);
+  if (defect !== undefined) {
+    return `defect: ${defect.defect instanceof Error ? defect.defect.message : String(defect.defect)}`;
+  }
+  return "interrupted";
 };
 
 const retryTransient = <A, R>(effect: Effect.Effect<A, StageFailure, R>) =>
@@ -171,7 +181,8 @@ export const ProduceEpisodeLive = ProduceEpisode.toLayer(
       if (!done.has("render")) {
         current = "render";
         for (let jobAttempt = 1; ; jobAttempt++) {
-          yield* Activity.make({
+          // 起動がリトライ後も一時的に失敗したら、その試行は失敗として次の jobAttempt に進む。
+          const startFailure = yield* Activity.make({
             name: `render-start#${jobAttempt}`,
             error: StageFailure,
             execute: Effect.gen(function* () {
@@ -180,8 +191,16 @@ export const ProduceEpisodeLive = ProduceEpisode.toLayer(
                 studio.startRender({ ...args(), attempt, job: "render", jobAttempt }),
               );
             }),
-          });
-          const result = yield* DurableDeferred.await(jobDeferred("render", jobAttempt));
+          }).pipe(
+            Effect.as(null),
+            Effect.catchTag("StageFailure", (failure) =>
+              failure.transient ? Effect.succeed(failure) : Effect.fail(failure),
+            ),
+          );
+          const result: JobResult =
+            startFailure === null
+              ? yield* DurableDeferred.await(jobDeferred("render", jobAttempt))
+              : { _tag: "Failed", reason: `start: ${startFailure.reason}`, transient: true };
           if (result._tag === "Succeeded") {
             yield* Activity.make({ name: "render", execute: record("render", result.artifacts) });
             acc = { ...acc, ...result.artifacts };
@@ -207,6 +226,16 @@ export const ProduceEpisodeLive = ProduceEpisode.toLayer(
         });
         yield* DurableDeferred.await(PublishApproval);
       }
+      // 中断は次の待ちまで届かないので、公開の直前に Episode に確かめる（却下との競合）。
+      const mayPublish = yield* Activity.make({
+        name: "begin-publish",
+        success: Schema.Boolean,
+        execute: episodes
+          .send(new BeginPublish({ runId, attempt }))
+          .pipe(Effect.map((receipt) => receipt.events.some((e) => e._tag === "PublishStarted"))),
+      });
+      // 却下・失敗済みなら Episode はもう終わっている。公開せずに run を終える。
+      if (!mayPublish) return;
       const published = yield* Activity.make({
         name: "publish",
         success: Schema.Struct({ videoIds: Schema.Array(Schema.String) }),
