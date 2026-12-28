@@ -2,6 +2,7 @@ import { Story } from "@alchemy.run/domain/Story";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
+import { EpisodeStatus } from "../src/Episode/EpisodeStatus.view.ts";
 import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
 import { RejectEpisode } from "../src/Episode/RejectEpisode.command.ts";
 import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
@@ -163,5 +164,46 @@ it.effect("ステージが defect で落ちたら、その内容を失敗の理�
       new EpisodeFailed({ attempt: 1, stage: "collect", reason: "defect: socket closed" }),
     ),
     Story.saga(ProduceEpisode, key(1), { _tag: "Died" }),
+    Story.view(EpisodeStatus, ep, {
+      status: "failed",
+      failedStage: "collect",
+      reason: "defect: socket closed",
+    }),
+  ),
+);
+
+it.effect("EpisodeStatus はレビュー待ちの revision と候補を見せ、公開後は videoId を見せる", () =>
+  makeStory().story(
+    ...requestEpisode(settings()),
+    ...collectAndSelect(),
+    ...writeForReview(1, null),
+    Story.view(EpisodeStatus, ep, {
+      status: "awaiting-review",
+      revision: 1,
+      candidate: ART.script(1),
+      completedStages: ["collect", "select"],
+    }),
+    Story.when(new ApproveScript({ runId: RUN, revision: 1, by: "op" })),
+    Story.then(
+      ep,
+      new ScriptApproved({ attempt: 1, revision: 1, by: "op" }),
+      new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) }),
+    ),
+    ...finishAfterScript(),
+    Story.view(EpisodeStatus, ep, {
+      status: "published",
+      candidate: null,
+      completedStages: [
+        "collect",
+        "select",
+        "script",
+        "voice",
+        "resolveVisuals",
+        "render",
+        "package",
+        "publish",
+      ],
+      videoIds: ["yt-long", "yt-short"],
+    }),
   ),
 );

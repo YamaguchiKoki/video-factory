@@ -5,6 +5,7 @@ import {
   EpisodeOrchestration,
   EpisodeOrchestrationLive,
 } from "./Episode/EpisodeOrchestration.policy.ts";
+import { EpisodeStatus } from "./Episode/EpisodeStatus.view.ts";
 import { JobDeadline, JobDeadlineLive } from "./Episode/JobDeadline.policy.ts";
 import { Notifications, NotificationsLive } from "./Episode/Notifications.policy.ts";
 import { ProduceEpisode, ProduceEpisodeLive } from "./Episode/ProduceEpisode.saga.ts";
@@ -12,6 +13,7 @@ import { ReviewDeadline, ReviewDeadlineLive } from "./Episode/ReviewDeadline.pol
 
 export class VideoFactory extends Domain.Model("VideoFactory", {
   aggregates: [Episode],
+  views: [EpisodeStatus],
   policies: [EpisodeOrchestration, ReviewDeadline, JobDeadline, Notifications],
   sagas: [ProduceEpisode],
 }) {}
