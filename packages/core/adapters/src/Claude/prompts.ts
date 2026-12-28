@@ -1,5 +1,5 @@
 import type { NewsItem } from "@vf/domain/Content/NewsItem";
-import type { Outline } from "@vf/domain/Content/Script";
+import type { Draft, Outline } from "@vf/domain/Content/Script";
 import type { Violation } from "@vf/domain/Content/ScriptLint";
 import type { ScriptBrief } from "@vf/domain/Content/Writer";
 import type { GenrePack } from "@vf/domain/Pack/GenrePack";
@@ -114,6 +114,7 @@ export const draftUser = (
   brief: ScriptBrief,
   outline: Outline,
   violations: ReadonlyArray<Violation>,
+  previous?: Draft,
 ): string =>
   [
     briefText(brief),
@@ -123,6 +124,9 @@ export const draftUser = (
     "",
     "この構成に沿って、本編（script）とショート（short）の発話と cue を書いてください。",
     "本編の topics はトピックと同じ順で、各トピックの blocks は premise・detail・deepDive の3つです。",
+    previous === undefined
+      ? ""
+      : `\n前回の台本（これを直して書き直す。違反の path はこの台本の中を指す）:\n${JSON.stringify(previous)}`,
     violations.length === 0
       ? ""
       : `\n前回の台本は次の検査に違反しました。すべて直してください:\n${violations

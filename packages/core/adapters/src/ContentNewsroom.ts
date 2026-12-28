@@ -18,6 +18,7 @@ import { LintReport, lintScript, type Violation } from "@vf/domain/Content/Scrip
 import { scoreCandidates, selectTopics, validateDrafts } from "@vf/domain/Content/selection";
 import { SelectedTopics } from "@vf/domain/Content/Topic";
 import { type ScriptBrief, Writer, type WriterFailure } from "@vf/domain/Content/Writer";
+import type { RunId } from "@vf/domain/Episode/aggregate/Episode.id";
 import { Newsroom } from "@vf/domain/External/Newsroom.external";
 import { StageFailure } from "@vf/domain/External/StageFailure.rejection";
 import type { GenrePack, SourceConfig } from "@vf/domain/Pack/GenrePack";
@@ -25,7 +26,7 @@ import { PackRegistry } from "@vf/domain/Pack/PackRegistry";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import { ArtifactStore } from "./ArtifactStore.ts";
-import { getJson, type MissingArtifact, putJson } from "./Artifacts.ts";
+import { artifactKey, getJson, type MissingArtifact, putJson } from "./Artifacts.ts";
 
 /** 台本に添える context 資料の上限（PDF の数）。 */
 const MAX_CONTEXTS = 3;
@@ -119,6 +120,37 @@ export const ContentNewsroom = Newsroom.toLayer(
         };
       });
 
+    /**
+     * 差し戻しの書き直しで、前の revision の台本を読む。Saga は承認前の台本を inputs に入れないので、
+     * 同じ run の成果物のキー（名前から決まる）から読む。差し戻しでなければ、または読めなければ undefined
+     * （前の台本なしでも書けるので、警告だけ残して続ける）。
+     */
+    const previousRevision = (
+      runId: RunId,
+      revision: number,
+      feedback: string | null,
+      pack: GenrePack,
+    ) => {
+      if (feedback === null || revision <= 1) return Effect.succeed<Draft | undefined>(undefined);
+      const schemas = makeScriptSchemas(pack.visuals);
+      const scriptName = `script.r${revision - 1}`;
+      const shortName = `script.short-r${revision - 1}`;
+      const inputs = {
+        [scriptName]: artifactKey(runId, scriptName),
+        [shortName]: artifactKey(runId, shortName),
+      };
+      return Effect.all({
+        script: getJson(store, inputs, scriptName, schemas.Script),
+        short: getJson(store, inputs, shortName, schemas.Short),
+      }).pipe(
+        Effect.catch((missing) =>
+          Effect.logWarning(`previous script not attached: ${missing.message}`).pipe(
+            Effect.as(undefined),
+          ),
+        ),
+      );
+    };
+
     return {
       // ここで起きうる失敗は StageFailure だけ（putJson の encode 失敗は defect）。
       collect: ({ runId, packId, window }) =>
@@ -192,11 +224,12 @@ export const ContentNewsroom = Newsroom.toLayer(
           const subjects = new Set(topics.flatMap((topic) => topic.subjects));
           const contexts = refs.filter((ref) => subjects.has(ref.subject)).slice(0, MAX_CONTEXTS);
           const brief: ScriptBrief = { pack, window, topics, items, contexts, feedback };
+          const schemas = makeScriptSchemas(pack.visuals);
           const outline = yield* writer.writeOutline(brief);
 
-          /** 本文を書いて lint にかける。violations は前回の違反（初回は空）。 */
-          const draftAndLint = (previous: ReadonlyArray<Violation>) =>
-            writer.writeDraft(brief, outline, previous).pipe(
+          /** 本文を書いて lint にかける。violations と previous は前回の違反と台本（初稿は空と undefined）。 */
+          const draftAndLint = (violations: ReadonlyArray<Violation>, previous?: Draft) =>
+            writer.writeDraft(brief, outline, violations, previous).pipe(
               Effect.map((draft: Draft) => ({
                 draft,
                 violations: lintScript({ ...draft, topics, items, window, rules: pack.script }),
@@ -206,9 +239,12 @@ export const ContentNewsroom = Newsroom.toLayer(
           // 初回 + 書き直し maxLintRetries 回まで。違反が残っても成果物は書き、判断はレビューに任せる。
           const maxAttempts = pack.script.maxLintRetries + 1;
           let attempts = 1;
-          let current = yield* draftAndLint([]);
+          let current = yield* draftAndLint(
+            [],
+            yield* previousRevision(runId, revision, feedback, pack),
+          );
           while (current.violations.length > 0 && attempts < maxAttempts) {
-            current = yield* draftAndLint(current.violations);
+            current = yield* draftAndLint(current.violations, current.draft);
             attempts += 1;
           }
           const { draft, violations } = current;
@@ -218,7 +254,6 @@ export const ContentNewsroom = Newsroom.toLayer(
             );
           }
 
-          const schemas = makeScriptSchemas(pack.visuals);
           const script = yield* putJson(
             store,
             runId,

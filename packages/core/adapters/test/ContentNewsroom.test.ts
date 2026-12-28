@@ -85,7 +85,11 @@ const news = (name: string, mode: NewsMode = "ok") =>
       );
 
 const setup = (options: Options = {}) => {
-  const calls = { violations: [] as Array<number>, feedback: [] as Array<string | null> };
+  const calls = {
+    violations: [] as Array<number>,
+    feedback: [] as Array<string | null>,
+    previous: [] as Array<string | null>,
+  };
   const plugins: Array<SourcePlugin> = [
     {
       kind: "fake-news",
@@ -135,8 +139,9 @@ const setup = (options: Options = {}) => {
       calls.feedback.push(brief.feedback);
       return Effect.succeed({ title: "t", sections: [] });
     },
-    writeDraft: (brief, _outline, violations) => {
+    writeDraft: (brief, _outline, violations, previous) => {
       calls.violations.push(violations.length);
+      calls.previous.push(previous === undefined ? null : previous.script.title);
       expect(brief.contexts.map((context) => context.subject)).toEqual(["USD"]);
       if (options.draftFailure !== undefined) return Effect.fail(options.draftFailure);
       const next = drafts.shift();
@@ -279,7 +284,10 @@ describe("ContentNewsroom", () => {
 
   it.effect("write: lint に通るまで書き直し、revision 付きの名前で3つ書く", () => {
     const bad = goodDraft();
-    const broken: Draft = { ...bad, short: { ...bad.short, topicId: "topic-9" } };
+    const broken: Draft = {
+      script: { ...bad.script, title: "broken" },
+      short: { ...bad.short, topicId: "topic-9" },
+    };
     const { calls, layer } = setup({ drafts: [broken, goodDraft()] });
     return run(
       Effect.gen(function* () {
@@ -300,9 +308,32 @@ describe("ContentNewsroom", () => {
           "script.short-r2",
         ]);
         expect(calls.violations).toEqual([0, 1]);
+        // 書き直しには違反した台本を添える。r1 は無いので初回は前回の台本なし。
+        expect(calls.previous).toEqual([null, "broken"]);
         expect(calls.feedback).toEqual(["直して"]);
         const lint = JSON.parse((yield* store.getText(artifacts["script.lint-r2"]!))!);
         expect(lint).toEqual({ passed: true, attempts: 2, violations: [] });
+      }),
+      layer,
+    );
+  });
+
+  it.effect("write: 差し戻しの書き直しには、前の revision の台本を添える", () => {
+    const first = goodDraft();
+    const previousDraft: Draft = { ...first, script: { ...first.script, title: "r1" } };
+    const { calls, layer } = setup({ drafts: [previousDraft, goodDraft(), goodDraft()] });
+    return run(
+      Effect.gen(function* () {
+        const newsroom = yield* Newsroom;
+        const collected = yield* newsroom.collect(args);
+        const selected = yield* newsroom.select({ ...args, inputs: collected.artifacts });
+        // Saga は承認前の台本を inputs に入れないので、inputs は collect と select の成果物だけ。
+        const inputs = { ...collected.artifacts, ...selected.artifacts };
+        yield* newsroom.write({ ...args, inputs, revision: 1, feedback: null });
+        yield* newsroom.write({ ...args, inputs, revision: 2, feedback: "直して" });
+        // 差し戻しが無ければ（再試行で revision だけ進んでいても）前の台本は添えない。
+        yield* newsroom.write({ ...args, inputs, revision: 3, feedback: null });
+        expect(calls.previous).toEqual([null, "r1", null]);
       }),
       layer,
     );

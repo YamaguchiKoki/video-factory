@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { NewsItem } from "@vf/domain/Content/NewsItem";
 import { HttpFailure, HttpFetch } from "@vf/domain/Content/ports";
+import type { Phase } from "@vf/domain/Content/Script";
 import type { Topic } from "@vf/domain/Content/Topic";
 import { Writer } from "@vf/domain/Content/Writer";
 import * as Effect from "effect/Effect";
@@ -34,7 +35,7 @@ const topics: Array<Topic> = [
   },
 ];
 const headline = { kind: "headline-card" as const, itemId: "a", headline: "h" };
-const block = (phase: string) => ({
+const block = (phase: Phase) => ({
   phase,
   scene: headline,
   utterances: [{ id: `${phase}-1`, text: "はい。", cues: [] }],
@@ -161,6 +162,22 @@ describe("ClaudeWriter", () => {
       expect(JSON.stringify(seen[0]?.parts)).toContain("長すぎます");
     }).pipe(Effect.provide(layer));
   });
+  it.effect("書き直しでは前回の台本を JSON で添える", () => {
+    const { seen, layer } = setup([draft, draft]);
+    return Effect.gen(function* () {
+      const writer = yield* Writer;
+      yield* writer.writeDraft(brief, outline, [], {
+        ...draft,
+        script: { ...draft.script, title: "前の題" },
+      });
+      const text = JSON.stringify(seen[0]?.parts);
+      expect(text).toContain("前回の台本");
+      expect(text).toContain("前の題");
+      yield* writer.writeDraft(brief, outline, []);
+      expect(JSON.stringify(seen[1]?.parts)).not.toContain("前回の台本");
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("本文にも PDF を渡す", () => {
     const { seen, layer } = setup([draft]);
     return Effect.gen(function* () {

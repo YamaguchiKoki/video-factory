@@ -105,13 +105,16 @@ export const ClaudeWriter = Layer.effect(
             fallback: true,
           });
         }).pipe(provide),
-      writeDraft: (brief, outline, violations) =>
+      writeDraft: (brief, outline, violations, previous) =>
         Effect.gen(function* () {
           const pdfs = yield* pdfParts(brief.contexts);
           return yield* generateStructured(makeScriptSchemas(brief.pack.visuals).Draft, {
             model: MODELS.writer,
             system: scriptSystem(brief.pack),
-            parts: [...pdfs, { type: "text", text: draftUser(brief, outline, violations) }],
+            parts: [
+              ...pdfs,
+              { type: "text", text: draftUser(brief, outline, violations, previous) },
+            ],
             effort: "high",
             maxTokens: 64_000,
             fallback: true,

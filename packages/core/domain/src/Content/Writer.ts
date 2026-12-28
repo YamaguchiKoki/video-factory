@@ -37,11 +37,16 @@ export class Writer extends Context.Service<
     }) => Effect.Effect<ReadonlyArray<CandidateDraft>, WriterFailure>;
     /** 構成を決める（spec §4.3 の 1）。 */
     readonly writeOutline: (brief: ScriptBrief) => Effect.Effect<Outline, WriterFailure>;
-    /** 本文を書く（spec §4.3 の 2）。violations は前回の ScriptLint の違反（初回は空）。 */
+    /**
+     * 本文を書く（spec §4.3 の 2）。violations は前回の ScriptLint の違反（初回は空）。
+     * previous は書き直しの元になる前回の台本（lint の書き直しでは違反した台本、
+     * レビューの差し戻しでは前の revision の台本）。初稿では省く。
+     */
     readonly writeDraft: (
       brief: ScriptBrief,
       outline: Outline,
       violations: ReadonlyArray<Violation>,
+      previous?: Draft,
     ) => Effect.Effect<Draft, WriterFailure>;
   }
 >()("VideoFactory/Writer") {}
