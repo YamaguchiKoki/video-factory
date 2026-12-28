@@ -1,13 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
 import { fxDaily } from "@vf/genre-fx-daily/fxDaily";
-import { plannedRequests } from "../src/cron.ts";
+import { planRequest } from "../src/cron.ts";
 import { manualRequest } from "../src/manualStart.ts";
 
 const AFTER_CLOSE = new Date("2026-12-24T22:30:00Z");
 
 describe("manualRequest", () => {
   it("取引日を省略すると直近のクローズを使い、cron と同じ入力を trigger=manual で作る", () => {
-    const [cron] = plannedRequests(AFTER_CLOSE);
+    const cron = planRequest(AFTER_CLOSE, fxDaily);
     expect(manualRequest(AFTER_CLOSE, { packId: "fx-daily" })).toEqual({
       _tag: "Request",
       input: { ...cron, trigger: "manual" },

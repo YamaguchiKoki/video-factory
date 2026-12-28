@@ -43,4 +43,13 @@ describe("GenrePack", () => {
       }),
     ).toThrow();
   });
+
+  it("タイムゾーンが Intl.DateTimeFormat で使えなければ拒否する", () => {
+    expect(() =>
+      Schema.decodeUnknownSync(GenrePack)({
+        ...valid,
+        schedule: { ...valid.schedule, timeZone: "America/Nowhere" },
+      }),
+    ).toThrow();
+  });
 });

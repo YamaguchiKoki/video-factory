@@ -15,9 +15,10 @@ import { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import { AccessConfig, makeAccessVerifier } from "./AccessAuth.ts";
-import { plannedRequests, requestEach } from "./cron.ts";
+import { requestPlanned } from "./cron.ts";
 import { handleJobCallback } from "./JobCallback.ts";
 import { JobSecret, JobSecretLive } from "./JobSecret.ts";
+import { packs } from "./packs.ts";
 import { PipelineApi, PipelineApiLive } from "./OperatorHttp.ts";
 import { R2ArtifactStore } from "./R2ArtifactStore.ts";
 import { route } from "./route.ts";
@@ -49,11 +50,16 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
     const hosted = Context.make(Model.Internals, yield* Model.Internals);
 
     // 30分おき: 開始すべき Episode を起動する（同じ runId は AlreadyRequested で冪等）。
+    // cron の handler は init の中で登録する。alchemy の listen は登録時の context（init が自身に
+    // provide したもの）を捕まえて各回の実行に渡すので、Model.Internals を明示しなくてよい。
+    // 一方 fetch は init が返す handler で、リクエストごとに実行される。init の context は
+    // 持ち込まれないので、in-process クライアントが要求する Model.Internals だけを `hosted` で渡す
+    // （上のコメントのとおり、init の context 全体は意図して渡さない）。
     yield* Cloudflare.Workers.cron("*/30 * * * *", (controller) =>
       Effect.gen(function* () {
         const client = yield* OperatorApi.clientInProcess;
-        // パックごとに失敗を受け止め、1つの失敗で残りのパックを飛ばさない。
-        yield* requestEach(plannedRequests(new Date(controller.scheduledTime)), (input) =>
+        // パックごとに計画と送信の失敗を受け止め、1つの失敗で残りのパックを飛ばさない。
+        yield* requestPlanned(new Date(controller.scheduledTime), packs, (input) =>
           client.RequestEpisode(input).pipe(
             Effect.tap(() => Effect.logInfo(`requested ${input.runId}`)),
             Effect.catchTag("AlreadyRequested", () => Effect.void),

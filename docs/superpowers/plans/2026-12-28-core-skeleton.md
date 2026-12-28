@@ -895,6 +895,15 @@ describe("GenrePack", () => {
       Schema.decodeUnknownSync(GenrePack)({ ...valid, schedule: { ...valid.schedule, weekdays: [0] } }),
     ).toThrow();
   });
+
+  it("タイムゾーンが Intl.DateTimeFormat で使えなければ拒否する", () => {
+    expect(() =>
+      Schema.decodeUnknownSync(GenrePack)({
+        ...valid,
+        schedule: { ...valid.schedule, timeZone: "America/Nowhere" },
+      }),
+    ).toThrow();
+  });
 });
 ```
 
@@ -912,6 +921,21 @@ import { PackId } from "../Episode/Episode.id.ts";
 import { EpisodeSettings } from "../Episode/EpisodeSettings.ts";
 
 const HourMinute = Schema.String.check(Schema.isPattern(/^([01]\d|2[0-3]):[0-5]\d$/));
+
+/**
+ * Intl.DateTimeFormat が受け付けるタイムゾーン（例: `America/New_York`）。誤ったゾーンは
+ * 計画の途中で RangeError になるので、パックの検証（apps/pipeline の packs のテスト）で止める。
+ */
+const TimeZone = Schema.String.check(
+  Schema.makeFilter((timeZone) => {
+    try {
+      return new Intl.DateTimeFormat("en-US", { timeZone }).resolvedOptions().timeZone !== "";
+    } catch {
+      return `unknown time zone: ${timeZone}`;
+    }
+  }),
+);
+
 const IsoWeekday = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 7 }));
 
 /** ジャンルパック（コアが使う項目）。プラグイン部分はサブプロジェクト2以降で追加する。 */
@@ -919,7 +943,7 @@ export const GenrePack = Schema.Struct({
   id: PackId,
   locale: Schema.String,
   schedule: Schema.Struct({
-    timeZone: Schema.String,
+    timeZone: TimeZone,
     time: HourMinute,
     weekdays: Schema.Array(IsoWeekday),
     startAfterMinutes: Schema.Int,
@@ -3582,7 +3606,7 @@ git commit -m "feat(genre-fx-daily): FX 日次パックのコア項目を追加"
 - Create: `apps/pipeline/package.json`, `tsconfig.json`, `vitest.config.ts`
 - Create: `apps/pipeline/src/packs.ts`, `src/cron.ts`, `src/manualStart.ts`, `src/JobSecret.ts`, `src/AccessAuth.ts`, `src/R2ArtifactStore.ts`, `src/StubStages.ts`
 - Modify: `packages/core/domain/src/Schedule/planEpisodeStart.ts`（`sessionCloseOn` / `windowBefore` を追加）
-- Test: `apps/pipeline/test/cron.test.ts`, `manualStart.test.ts`, `JobSecret.test.ts`, `AccessAuth.test.ts`, `StubStages.test.ts`, `packages/core/domain/test/planEpisodeStart.test.ts`
+- Test: `apps/pipeline/test/packs.test.ts`, `cron.test.ts`, `manualStart.test.ts`, `JobSecret.test.ts`, `AccessAuth.test.ts`, `StubStages.test.ts`, `packages/core/domain/test/planEpisodeStart.test.ts`
 
 手動起動はクライアントから settings を受け取らない（運用者がレビューのゲートを外せてしまうため）。パックと取引日だけを受け取り、window はパックのスケジュールから、settings はパックから導く。その計算を `manualStart.ts` に純粋関数として置く。
 
@@ -3686,46 +3710,100 @@ describe("windowBefore", () => {
 `apps/pipeline/test/cron.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
+import { PackId } from "@vf/domain/Episode/Episode.id";
+import type { GenrePack } from "@vf/domain/Pack/GenrePack";
+import { fxDaily } from "@vf/genre-fx-daily/fxDaily";
 import * as Effect from "effect/Effect";
-import { plannedRequests, requestEach } from "../src/cron.ts";
+import { planRequest, requestPlanned } from "../src/cron.ts";
 
-describe("plannedRequests", () => {
+const AFTER_CLOSE = new Date("2026-12-24T22:30:00Z");
+
+/** id だけ変えた fxDaily。 */
+const packWith = (id: string, schedule: Partial<GenrePack["schedule"]> = {}): GenrePack => ({
+  ...fxDaily,
+  id: PackId.make(id),
+  schedule: { ...fxDaily.schedule, ...schedule },
+});
+
+describe("planRequest", () => {
   it("開始すべきパックについて RequestEpisode の入力を作る", () => {
-    expect(plannedRequests(new Date("2026-12-24T22:30:00Z"))).toEqual([
-      {
-        runId: "fx-daily:2026-12-24",
-        packId: "fx-daily",
-        window: { from: "2026-12-23T22:00:00.000Z", to: "2026-12-24T22:00:00.000Z" },
-        settings: {
-          review: { gate: true, timeoutMinutes: 120, onTimeout: "reject", maxRevisions: 3 },
-          publishGate: false,
-          render: { deadlineMinutes: 60, maxAttempts: 2 },
-        },
-        trigger: "cron",
+    expect(planRequest(AFTER_CLOSE, fxDaily)).toEqual({
+      runId: "fx-daily:2026-12-24",
+      packId: "fx-daily",
+      window: { from: "2026-12-23T22:00:00.000Z", to: "2026-12-24T22:00:00.000Z" },
+      settings: {
+        review: { gate: true, timeoutMinutes: 120, onTimeout: "reject", maxRevisions: 3 },
+        publishGate: false,
+        render: { deadlineMinutes: 60, maxAttempts: 2 },
       },
-    ]);
+      trigger: "cron",
+    });
   });
 
-  it("開始時刻でなければ空", () => {
-    expect(plannedRequests(new Date("2026-12-24T20:00:00Z"))).toEqual([]);
+  it("開始時刻でなければ null", () => {
+    expect(planRequest(new Date("2026-12-24T20:00:00Z"), fxDaily)).toBeNull();
   });
 });
 
-describe("requestEach", () => {
-  it.effect("1つのパックが失敗しても、残りのパックを起動する", () =>
+describe("requestPlanned", () => {
+  it.effect("1つのパックの送信が失敗しても、残りのパックを起動する", () =>
     Effect.gen(function* () {
       const sent: Array<string> = [];
-      const inputs = ["a", "b", "c"].map((id) => ({ runId: id }));
-      yield* requestEach(inputs, (input) =>
-        input.runId === "a"
+      const packs = ["a", "b", "c"].map((id) => packWith(id));
+      yield* requestPlanned(AFTER_CLOSE, packs, (input) =>
+        input.packId === "a"
           ? Effect.fail("boom")
-          : input.runId === "b"
+          : input.packId === "b"
             ? Effect.die("defect")
             : Effect.sync(() => void sent.push(input.runId)),
       );
-      expect(sent).toEqual(["c"]);
+      expect(sent).toEqual(["c:2026-12-24"]);
     }),
   );
+
+  it.effect("1つのパックの計画が例外を投げても、残りのパックを起動する", () =>
+    Effect.gen(function* () {
+      const sent: Array<string> = [];
+      // スキーマを通らないパック: 計画の途中で Intl が RangeError を投げる。
+      const broken = packWith("broken", { timeZone: "America/Nowhere" });
+      yield* requestPlanned(AFTER_CLOSE, [broken, packWith("ok")], (input) =>
+        Effect.sync(() => void sent.push(input.runId)),
+      );
+      expect(sent).toEqual(["ok:2026-12-24"]);
+    }),
+  );
+
+  it.effect("開始時刻でないパックは送らない", () =>
+    Effect.gen(function* () {
+      const sent: Array<string> = [];
+      yield* requestPlanned(new Date("2026-12-24T20:00:00Z"), [fxDaily], (input) =>
+        Effect.sync(() => void sent.push(input.runId)),
+      );
+      expect(sent).toEqual([]);
+    }),
+  );
+});
+```
+
+`apps/pipeline/test/packs.test.ts`（全パックを GenrePack で検証し、id の重複が無いことを確かめる。spec §6.5）:
+```ts
+import { describe, expect, it } from "@effect/vitest";
+import { GenrePack } from "@vf/domain/Pack/GenrePack";
+import * as Schema from "effect/Schema";
+import { packs } from "../src/packs.ts";
+
+describe("packs", () => {
+  it.each(packs.map((pack) => [pack.id, pack] as const))(
+    "%s は GenrePack として正しい",
+    (_id, pack) => {
+      expect(() => Schema.decodeUnknownSync(GenrePack)(pack)).not.toThrow();
+    },
+  );
+
+  it("id が重複しない", () => {
+    const ids = packs.map((pack) => pack.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
 });
 ```
 
@@ -3733,14 +3811,14 @@ describe("requestEach", () => {
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import { fxDaily } from "@vf/genre-fx-daily/fxDaily";
-import { plannedRequests } from "../src/cron.ts";
+import { planRequest } from "../src/cron.ts";
 import { manualRequest } from "../src/manualStart.ts";
 
 const AFTER_CLOSE = new Date("2026-12-24T22:30:00Z");
 
 describe("manualRequest", () => {
   it("取引日を省略すると直近のクローズを使い、cron と同じ入力を trigger=manual で作る", () => {
-    const [cron] = plannedRequests(AFTER_CLOSE);
+    const cron = planRequest(AFTER_CLOSE, fxDaily);
     expect(manualRequest(AFTER_CLOSE, { packId: "fx-daily" })).toEqual({
       _tag: "Request",
       input: { ...cron, trigger: "manual" },
@@ -4115,42 +4193,44 @@ export const findPack = (packId: string): GenrePack | undefined =>
 `apps/pipeline/src/cron.ts`:
 ```ts
 import type { RequestEpisode } from "@vf/domain/Episode/RequestEpisode.command";
-import * as Effect from "effect/Effect";
+import type { GenrePack } from "@vf/domain/Pack/GenrePack";
 import { planEpisodeStart } from "@vf/domain/Schedule/planEpisodeStart";
-import { packs } from "./packs.ts";
+import * as Effect from "effect/Effect";
 
 export type RequestInput = ConstructorParameters<typeof RequestEpisode>[0];
 
-/** いま開始すべき Episode の RequestEpisode 入力。cron は30分おきに呼ぶ。 */
-export const plannedRequests = (now: Date): ReadonlyArray<RequestInput> =>
-  packs.flatMap((pack) => {
-    const plan = planEpisodeStart(now, pack);
-    return plan === null
-      ? []
-      : [
-          {
-            runId: plan.runId,
-            packId: pack.id,
-            window: plan.window,
-            settings: pack.settings,
-            trigger: "cron" as const,
-          },
-        ];
-  });
+/** いま開始すべきなら、そのパックの RequestEpisode 入力。でなければ null。 */
+export const planRequest = (now: Date, pack: GenrePack): RequestInput | null => {
+  const plan = planEpisodeStart(now, pack);
+  return plan === null
+    ? null
+    : {
+        runId: plan.runId,
+        packId: pack.id,
+        window: plan.window,
+        settings: pack.settings,
+        trigger: "cron",
+      };
+};
 
 /**
- * 入力ごとに `send` を実行する。1つの失敗（defect を含む）はログに出して、残りを続ける。
+ * パックごとに計画して `send` を実行する。cron は30分おきに呼ぶ。
+ * 計画（例外を含む）も送信（defect を含む）もパック単位で受け止め、ログに出して残りを続ける。
  */
-export const requestEach = <I extends { readonly runId: string }, E, R>(
-  inputs: ReadonlyArray<I>,
-  send: (input: I) => Effect.Effect<unknown, E, R>,
+export const requestPlanned = <E, R>(
+  now: Date,
+  packs: ReadonlyArray<GenrePack>,
+  send: (input: RequestInput) => Effect.Effect<unknown, E, R>,
 ): Effect.Effect<void, never, R> =>
   Effect.forEach(
-    inputs,
-    (input) =>
-      send(input).pipe(
+    packs,
+    (pack) =>
+      Effect.suspend(() => {
+        const input = planRequest(now, pack);
+        return input === null ? Effect.void : send(input);
+      }).pipe(
         Effect.catchCause((cause) =>
-          Effect.logError(`cron failed to request ${input.runId}`, cause),
+          Effect.logError(`cron failed to request pack ${pack.id}`, cause),
         ),
       ),
     { discard: true },
@@ -4472,7 +4552,7 @@ export const StubStages = Layer.mergeAll(StubNewsroom, StubStudio, StubChannel);
 - [ ] **Step 5: テストが通ることを確認**
 
 Run: `pnpm --filter @vf/domain test && pnpm --filter @vf/pipeline test && pnpm --filter @vf/pipeline typecheck`
-Expected: PASS（pipeline は cron 3件、manualStart 8件、JobSecret 3件、AccessAuth 9件、StubStages 2件）
+Expected: PASS（pipeline は packs 2件、cron 5件、manualStart 8件、JobSecret 3件、AccessAuth 9件、StubStages 2件）
 
 - [ ] **Step 6: コミット**
 
@@ -4944,9 +5024,10 @@ import { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import { AccessConfig, makeAccessVerifier } from "./AccessAuth.ts";
-import { plannedRequests, requestEach } from "./cron.ts";
+import { requestPlanned } from "./cron.ts";
 import { handleJobCallback } from "./JobCallback.ts";
 import { JobSecret, JobSecretLive } from "./JobSecret.ts";
+import { packs } from "./packs.ts";
 import { PipelineApi, PipelineApiLive } from "./OperatorHttp.ts";
 import { R2ArtifactStore } from "./R2ArtifactStore.ts";
 import { route } from "./route.ts";
@@ -4978,11 +5059,16 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
     const hosted = Context.make(Model.Internals, yield* Model.Internals);
 
     // 30分おき: 開始すべき Episode を起動する（同じ runId は AlreadyRequested で冪等）。
+    // cron の handler は init の中で登録する。alchemy の listen は登録時の context（init が自身に
+    // provide したもの）を捕まえて各回の実行に渡すので、Model.Internals を明示しなくてよい。
+    // 一方 fetch は init が返す handler で、リクエストごとに実行される。init の context は
+    // 持ち込まれないので、in-process クライアントが要求する Model.Internals だけを `hosted` で渡す
+    // （上のコメントのとおり、init の context 全体は意図して渡さない）。
     yield* Cloudflare.Workers.cron("*/30 * * * *", (controller) =>
       Effect.gen(function* () {
         const client = yield* OperatorApi.clientInProcess;
-        // パックごとに失敗を受け止め、1つの失敗で残りのパックを飛ばさない。
-        yield* requestEach(plannedRequests(new Date(controller.scheduledTime)), (input) =>
+        // パックごとに計画と送信の失敗を受け止め、1つの失敗で残りのパックを飛ばさない。
+        yield* requestPlanned(new Date(controller.scheduledTime), packs, (input) =>
           client.RequestEpisode(input).pipe(
             Effect.tap(() => Effect.logInfo(`requested ${input.runId}`)),
             Effect.catchTag("AlreadyRequested", () => Effect.void),
