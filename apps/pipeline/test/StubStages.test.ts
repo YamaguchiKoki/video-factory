@@ -6,12 +6,13 @@ import { Channel } from "@vf/domain/Production/Channel.external";
 import { Newsroom } from "@vf/domain/Production/Newsroom.external";
 import { Studio } from "@vf/domain/Production/Studio.external";
 import { RuntimeContext } from "alchemy/RuntimeContext";
+import { isUserFacing } from "alchemy/UserFacingError";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
 import { JobSecret } from "../src/JobSecret.ts";
-import { StubStages, stubsAllowedOn } from "../src/StubStages.ts";
+import { StubStageNotAllowed, StubStages, stubsAllowedOn } from "../src/StubStages.ts";
 
 const SECRET = "test-secret-0123456789abcdefghijklmnop";
 const args = {
@@ -71,4 +72,10 @@ describe("stubsAllowedOn", () => {
   it.each(["prod", "live_alice", "development", "staging"])("%s では stub を許さない", (stage) => {
     expect(stubsAllowedOn(stage)).toBe(false);
   });
+});
+
+it("dev 以外への配備を止めるエラーは、alchemy の CLI が1行で表示する", () => {
+  const error = new StubStageNotAllowed({ stage: "prod" });
+  expect(isUserFacing(error)).toBe(true);
+  expect(error.message).toContain('stage "prod"');
 });

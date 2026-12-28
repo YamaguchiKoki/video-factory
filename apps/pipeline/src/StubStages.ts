@@ -4,6 +4,8 @@ import type { RunId } from "@vf/domain/Episode/Episode.id";
 import { Channel } from "@vf/domain/Production/Channel.external";
 import { Newsroom } from "@vf/domain/Production/Newsroom.external";
 import { Studio } from "@vf/domain/Production/Studio.external";
+import { UserFacingError } from "alchemy/UserFacingError";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
@@ -15,6 +17,19 @@ import { JobSecret } from "./JobSecret.ts";
  */
 export const stubsAllowedOn = (stage: string): boolean =>
   stage === "dev" || stage.startsWith("dev_");
+
+/** stub のまま dev 以外へ配備しようとした。alchemy の CLI は `message` を1行のエラーとして表示する。 */
+export class StubStageNotAllowed extends Data.TaggedError("StubStageNotAllowed")<{
+  readonly stage: string;
+}> {
+  readonly [UserFacingError] = true;
+  override get message(): string {
+    return (
+      `stage "${this.stage}" への配備は止めている: pipeline はまだ stub のステージを配線している。` +
+      "dev（--stage dev、または alchemy dev の既定 dev_${USER}）だけに配備できる。"
+    );
+  }
+}
 
 /** コールバック用トークンの有効期間（秒）。 */
 const CALLBACK_TOKEN_TTL_SECONDS = 2 * 60 * 60;
