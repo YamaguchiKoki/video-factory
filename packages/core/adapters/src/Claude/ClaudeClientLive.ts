@@ -17,6 +17,14 @@ export const AnthropicApiKey = Config.Redacted("ANTHROPIC_API_KEY");
 /** サーバー側の代替（`fallbacks`）を有効にする beta。 */
 const FALLBACK_BETA = "server-side-fallback-2026-07-01";
 
+/** 一時的な失敗を表す API のエラー種別（stream の途中で返るもの）。 */
+const TRANSIENT_TYPES: ReadonlySet<string> = new Set([
+  "overloaded_error",
+  "api_error",
+  "rate_limit_error",
+  "timeout_error",
+]);
+
 /** SDK の例外を一時的・恒久的に分ける（全体 spec §8）。メッセージの文字列では分けない。 */
 export const classifyError = (error: unknown): ClaudeCallError => {
   const message = error instanceof Error ? error.message : String(error);
@@ -29,8 +37,12 @@ export const classifyError = (error: unknown): ClaudeCallError => {
     return new ClaudeCallError({ message, transient: true });
   }
   if (error instanceof Anthropic.APIError) {
-    const status = typeof error.status === "number" ? error.status : 0;
-    return new ClaudeCallError({ message, transient: status >= 500 });
+    // stream の途中の error イベントは status の無い APIError になるので、本文の error.type で分ける。
+    const transient =
+      typeof error.status === "number"
+        ? error.status >= 500
+        : error.type !== null && TRANSIENT_TYPES.has(error.type);
+    return new ClaudeCallError({ message, transient });
   }
   return new ClaudeCallError({ message, transient: false });
 };

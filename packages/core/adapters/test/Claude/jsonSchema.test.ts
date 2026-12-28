@@ -56,6 +56,14 @@ describe("toClaudeJsonSchema", () => {
     expect(JSON.stringify(root)).toContain('"$ref":"#/$defs/X"');
   });
 
+  it("キーワードと同じ名前のフィールドは残す", () => {
+    const root = toClaudeJsonSchema(
+      Schema.Struct({ format: Schema.String, pattern: Schema.String, not: Schema.String }),
+    ) as { properties: Record<string, unknown>; required: Array<string> };
+    expect(Object.keys(root.properties)).toEqual(["format", "pattern", "not"]);
+    expect(root.required).toEqual(["format", "pattern", "not"]);
+  });
+
   it("空の共用体（not）があれば例外にする（パックの設定の誤り）", () => {
     expect(() => toClaudeJsonSchema(Schema.Struct({ never: Schema.Never }))).toThrow(/not/);
   });

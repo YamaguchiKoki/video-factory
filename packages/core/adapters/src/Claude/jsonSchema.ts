@@ -19,6 +19,14 @@ const DROPPED = new Set([
   "format",
 ]);
 
+/** 値が「名前 → スキーマ」の表になっているキーワード。キーはフィールド名なので、値だけを清める。 */
+const NAMED = new Set(["properties", "$defs"]);
+
+const cleanNamed = (table: unknown): unknown => {
+  if (table === null || typeof table !== "object" || Array.isArray(table)) return clean(table);
+  return Object.fromEntries(Object.entries(table).map(([name, value]) => [name, clean(value)]));
+};
+
 const clean = (node: unknown): unknown => {
   if (Array.isArray(node)) return node.map(clean);
   if (node === null || typeof node !== "object") return node;
@@ -27,7 +35,7 @@ const clean = (node: unknown): unknown => {
     // 空の共用体（Schema.Never）は {"not":{}} になり、構造化出力が 400 で拒否する。パックの設定の誤り。
     if (key === "not") throw new Error("JSON Schema contains `not` (an empty union?)");
     if (DROPPED.has(key)) continue;
-    out[key === "oneOf" ? "anyOf" : key] = clean(value);
+    out[key === "oneOf" ? "anyOf" : key] = NAMED.has(key) ? cleanNamed(value) : clean(value);
   }
   if (out["type"] === "object") out["additionalProperties"] = false;
   return out;

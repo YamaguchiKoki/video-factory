@@ -23,6 +23,20 @@ describe("classifyError", () => {
     ).toBe(true);
   });
 
+  it("stream の途中の error イベント（status なし）は error.type で分ける", () => {
+    const midStream = (type: "overloaded_error" | "api_error" | "invalid_request_error") =>
+      new Anthropic.APIError(
+        undefined,
+        { type: "error", error: { type } },
+        undefined,
+        headers,
+        type,
+      );
+    expect(classifyError(midStream("overloaded_error")).transient).toBe(true);
+    expect(classifyError(midStream("api_error")).transient).toBe(true);
+    expect(classifyError(midStream("invalid_request_error")).transient).toBe(false);
+  });
+
   it("認証・権限・リクエストの誤り（クレジット不足を含む）は恒久的", () => {
     expect(
       classifyError(new Anthropic.AuthenticationError(401, undefined, "bad key", headers))
