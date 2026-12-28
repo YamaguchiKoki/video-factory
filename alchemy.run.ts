@@ -4,7 +4,7 @@ import PipelineWorker from "@vf/pipeline/PipelineWorker";
 import { StubStageNotAllowed, stubsAllowedOn } from "@vf/pipeline/outbound/StubStages";
 import * as Alchemy from "alchemy";
 import * as Output from "alchemy/Output";
-import { defaultProviderMode } from "alchemy/ProviderMode";
+import { defaultProviderMode, type ProviderMode } from "alchemy/ProviderMode";
 import { Stage } from "alchemy/Stage";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
@@ -28,9 +28,13 @@ export default Alchemy.Stack(
     const pipeline = yield* PipelineWorker;
 
     // alchemy dev のローカルの Worker にはクラウド側の ID も公開 URL も無く、Access で守れない。
-    // ローカルでは Worker の dev.access がログイン済みの1人を模すので、Access は配備のときだけ作る。
+    // ローカルでは Worker の dev.access がログイン済みの1人を模すので、Access は Worker が
+    // クラウドで動くときだけ作る。判定は Worker 自身のモードで行う（alchemy が Worker の access
+    // 設定に使うのと同じ式）。alchemy dev の中でも remote() で配備した Worker は守られる。
+    const workerMode =
+      (pipeline as { readonly Mode?: ProviderMode }).Mode ?? (yield* defaultProviderMode);
     const callbackBypassDomain =
-      (yield* defaultProviderMode) === "local" ? undefined : yield* protectWithAccess(pipeline);
+      workerMode === "local" ? undefined : yield* protectWithAccess(pipeline);
 
     return {
       url: pipeline.url.as<string>(),
@@ -47,6 +51,7 @@ export default Alchemy.Stack(
  */
 const protectWithAccess = (pipeline: Effect.Success<typeof PipelineWorker>) =>
   Effect.gen(function* () {
+    // Worker も同じ値を読んで照合する（AllowedOperator）。
     const allowedEmail = yield* Config.String("ACCESS_ALLOWED_EMAIL");
     yield* Cloudflare.Access.Application("PipelineAccess", {
       type: "self_hosted",

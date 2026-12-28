@@ -14,7 +14,7 @@ const pathOf = (url: string): string =>
 
 /**
  * 行き先を決める。パスは正規化しない（大文字や二重スラッシュは運用 API に入れない）。
- * `/api` 以下は Access の JWT を検証してから配信する。
+ * `/api` 以下は、Access が通した、許可した人のリクエストだけを配信する。
  */
 export const route = (url: string, method: string): Route => {
   const path = pathOf(url);

@@ -26,7 +26,7 @@ Cloudflare 上の dev stage で通す手順。`<host>` は配備の出力の `ur
 | 変数 | 中身 |
 |---|---|
 | `JOB_TOKEN_SECRET` | ジョブのコールバック用トークンの HMAC 鍵（32 バイト以上）。`openssl rand -hex 32` で作る |
-| `ACCESS_ALLOWED_EMAIL` | 運用 API を使ってよい人のメールアドレス（Access のポリシー） |
+| `ACCESS_ALLOWED_EMAIL` | 運用 API を使ってよい人のメールアドレス。Access のポリシーに使い、Worker も同じ値と照合する |
 
 ```
 JOB_TOKEN_SECRET=... ACCESS_ALLOWED_EMAIL=... pnpm run deploy --stage dev        # plan を見る
@@ -44,7 +44,7 @@ JOB_TOKEN_SECRET=... ACCESS_ALLOWED_EMAIL=... pnpm run deploy --stage dev --yes 
 - **PipelineAccess**: Worker 全体（workers.dev とバージョンのプレビュー URL）を守る。許可は `ACCESS_ALLOWED_EMAIL` だけ。
 - **JobCallbackBypass**: `<host>/jobs/callback` だけ Access を通さない（ジョブ単位の署名トークンで守る）。パス単位のアプリケーションは Worker 単位のものより先に評価される。
 
-Worker は、Access が通したリクエストに付く `ctx.access` から操作者（メールアドレス、サービストークンならクライアント ID）を得る。`ctx.access` が無ければ 401 を返す。
+Worker は、Access が通したリクエストに付く `ctx.access` から操作者のメールアドレスを得て、`ACCESS_ALLOWED_EMAIL` と照合する。`ctx.access` が無い、メールアドレスが無い（サービストークン）、または一致しなければ 401 を返す。同じアカウントの別の Access アプリケーションがこの Worker を通しても、許可した人以外は運用 API を使えない。
 
 ### 確認した応答
 
@@ -58,10 +58,12 @@ Worker は、Access が通したリクエストに付く `ctx.access` から操�
 
 Access アプリケーションは配備のときだけ作る。ローカルの Worker にはクラウド側の ID も公開 URL も無いため。
 ローカルでは Worker の `dev.access` が `dev@localhost` のログインを模すので、運用 API を普通の curl で呼べる。
-`ACCESS_ALLOWED_EMAIL` は要らない。
+Worker は許可したメールアドレスと照合するので、`ACCESS_ALLOWED_EMAIL` を `dev@localhost` にする。
+stage は既定（`dev_$USER`）のまま動かす。配備済みの stage（`--stage dev`）で動かすと、その stage の Access と Worker が
+ローカル用に置き換えられる。
 
 ```
-JOB_TOKEN_SECRET=... pnpm exec alchemy dev
+JOB_TOKEN_SECRET=... ACCESS_ALLOWED_EMAIL=dev@localhost pnpm exec alchemy dev
 curl -X POST http://localhost:<port>/api/episodes/start -H 'content-type: application/json' -d '{"packId":"fx-daily"}'
 ```
 

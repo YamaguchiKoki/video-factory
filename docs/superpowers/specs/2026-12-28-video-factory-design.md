@@ -114,7 +114,7 @@ Saga はジョブからの完了 signal を `DurableDeferred` で待つ。20〜4
 | Containers（`apps/renderer`） | `/render`（Remotion）、暫定の `/resolve`（Node 依存のビジュアル解決） |
 | Cron Triggers | パックの schedule による起動 |
 | Secrets | `JOB_TOKEN_SECRET`（ジョブのコールバック用トークンの HMAC 鍵）。サブプロジェクト2以降で Anthropic / Google / YouTube OAuth リフレッシュトークン / Discord Webhook を追加する |
-| Access | スタックが2つの Access アプリケーションを作る。Worker 全体（workers.dev とプレビュー URL）を守るもの（許可するメールアドレスは配備時の環境変数 `ACCESS_ALLOWED_EMAIL`）と、`/jobs/callback` だけを通す bypass。Worker は Access が通したリクエストに付く `ctx.access` から操作者を得る。Zero Trust の組織（チームドメイン）はアカウントに1つで変更できないため、スタックでは管理しない |
+| Access | スタックが2つの Access アプリケーションを作る。Worker 全体（workers.dev とプレビュー URL）を守るもの（許可するメールアドレスは配備時の環境変数 `ACCESS_ALLOWED_EMAIL`）と、`/jobs/callback` だけを通す bypass。Worker は Access が通したリクエストに付く `ctx.access` から操作者のメールアドレスを得て、同じ `ACCESS_ALLOWED_EMAIL` と照合する（別の Access アプリケーションに通されても、許可した人しか使えない）。Zero Trust の組織（チームドメイン）はアカウントに1つで変更できないため、スタックでは管理しない |
 
 Containers の上限（2026-12 時点）: 定義済み最大 `standard-4`（4 vCPU / 12 GiB / 20 GB）、カスタムで最大 8 vCPU / 24 GiB / 40 GB。
 

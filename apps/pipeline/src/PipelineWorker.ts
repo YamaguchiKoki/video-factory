@@ -14,7 +14,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
-import { operatorOf } from "./operator/AccessAuth.ts";
+import { AllowedOperator, operatorOf } from "./operator/AccessAuth.ts";
 import { requestPlanned } from "./start/cron.ts";
 import { handleJobCallback } from "./jobs/JobCallback.ts";
 import { JobSecret, JobSecretLive } from "./jobs/JobSecret.ts";
@@ -40,13 +40,14 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
   {
     main: import.meta.url,
     // Worker 全体は alchemy.run.ts の Access アプリケーションで守る。alchemy dev ではログイン済みの
-    // 1人を模す（配備した Worker には効かない）。
+    // 1人を模す（配備した Worker には効かない）。ローカルでは ACCESS_ALLOWED_EMAIL を同じ値にする。
     dev: { access: { identity: { email: "dev@localhost" } } },
   },
   Effect.gen(function* () {
     // Init で読んだ Config は、配備時に環境変数から読まれて Worker に secret として束縛される。
     // 誤った値は設定エラーにして、配備の時点で止める。
     const jobSecret = yield* JobSecret;
+    const allowedOperator = yield* AllowedOperator;
     // in-process のクライアントと運用 API の handlers は、リクエストごとにホストしたモデルを要求する。
     // 初期化の context 全体（Scope、MemoMap、ConfigProvider、Logger など）をリクエストに持ち込まない
     // ように、モデルのサービスだけを取り出して渡す。
@@ -107,10 +108,10 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
                   Effect.provideContext(hosted),
                 ),
             });
-          // 運用 API: Access が通したリクエストか確かめる（Access の設定漏れに備えて Worker でも確かめる）。
+          // 運用 API: Access が通した、許可した人のリクエストか Worker でも確かめる（operatorOf）。
           case "Api": {
             const access = yield* Cloudflare.Access.Context;
-            const operator = yield* operatorOf(access).pipe(Effect.option);
+            const operator = yield* operatorOf(access, allowedOperator).pipe(Effect.option);
             if (operator._tag === "None") {
               return HttpServerResponse.text("unauthorized", { status: 401 });
             }
