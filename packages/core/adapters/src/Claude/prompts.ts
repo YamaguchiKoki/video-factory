@@ -61,11 +61,12 @@ export const scriptSystem = (pack: GenrePack): string => {
     "",
     "書き方の決まり:",
     `- 1つの発話は1文にし、${pack.script.maxUtteranceChars}文字以内にする。`,
+    "- 各ブロックの phase はブロックの名前と同じにする（本編: greeting、overview、premise、detail、deepDive、closing。ショート: hook、summary、cta）。",
     "- 発話の id は台本全体で一意にする（例: greeting-1、topic-1-premise-2、short-hook-1）。",
     "- 時刻・数値は記事か添付資料にあるものだけを使い、推測で作らない。",
     `- 記事の文をそのまま写さず、自分の言葉で言い換える（${pack.script.minVerbatimChars}文字以上続けて同じにしない）。触れるときは出典（媒体名）を言う。`,
     "- 投資の助言や売買の推奨はしない。見通しを語るときは、記事や資料が示す見方として伝える。",
-    "- scene はブロック全体の映像、cue は発話の開始時に出す重ね表示。時刻（price-chart の range、event-marker の at）は対象期間内の ISO-8601（UTC、例: 2026-01-02T13:30:00.000Z）で書く。",
+    "- scene はブロック全体の映像、cue は発話の開始時に出す重ね表示。時刻（price-chart の range、event-marker の at）は対象期間内の ISO-8601（UTC、例: 2026-01-02T13:30:00.000Z）で書く。対象期間は開始を含み終了を含まない（price-chart の range の終わりだけは終了ちょうどでもよい）。",
     "- price-chart の pair は、そのトピックの対象のどれかを含む通貨ペアにする（例: 対象が USD なら USDJPY）。range は from < to にする。",
     "- headline-card と event-marker の itemId には、記事の article の id 属性の値を書く。",
     "- short の topicId は、与えたトピックの id のどれかにする。",
@@ -76,35 +77,43 @@ export const scriptSystem = (pack: GenrePack): string => {
   ].join("\n");
 };
 
-const briefText = (brief: ScriptBrief): string => {
-  const referenced = new Set(brief.topics.flatMap((topic) => topic.itemIds));
-  const topics = brief.topics
+/**
+ * トピックの一覧。title と angle は記事から LLM が作った文なので、記事と同じく逃がして包む。
+ * id 以外の属性は対象・時間帯・参照記事。
+ */
+const listTopics = (topics: ScriptBrief["topics"]): string =>
+  topics
     .map(
       (topic) =>
-        `${topic.id}: ${topic.title}（対象: ${topic.subjects.join(", ")}、切り口: ${topic.angle}、` +
-        `時間帯: ${topic.timeRange.from}〜${topic.timeRange.to}、記事: ${topic.itemIds.join(", ")}）`,
+        `<topic id="${escapeAttr(topic.id)}" subjects="${escapeAttr(topic.subjects.join(", "))}" ` +
+        `from="${escapeAttr(topic.timeRange.from)}" to="${escapeAttr(topic.timeRange.to)}" ` +
+        `items="${escapeAttr(topic.itemIds.join(", "))}">` +
+        `<title>${escapeXml(topic.title)}</title><angle>${escapeXml(topic.angle)}</angle></topic>`,
     )
     .join("\n");
+
+/** 構成と本文に共通の入力。attachedPdfs は実際に添付できた PDF の数。 */
+const briefText = (brief: ScriptBrief, attachedPdfs: number): string => {
+  const referenced = new Set(brief.topics.flatMap((topic) => topic.itemIds));
+  const topics = listTopics(brief.topics);
   return [
     `対象期間: ${brief.window.from} 〜 ${brief.window.to}`,
     "",
-    "トピック（この順に書く）:",
+    "トピック（この順に書く。title は見出し、angle は切り口、from〜to は時間帯、items は参照記事の id）:",
     topics,
     "",
     "参照記事:",
     listItems(brief.items.filter((item) => referenced.has(item.id))),
-    brief.contexts.length > 0
-      ? "\n添付の PDF は背景資料です。必要な箇所だけ参考にしてください。"
-      : "",
+    attachedPdfs > 0 ? "\n添付の PDF は背景資料です。必要な箇所だけ参考にしてください。" : "",
     brief.feedback === null
       ? ""
       : `\nレビューの差し戻しコメント（必ず反映する）:\n${brief.feedback}`,
   ].join("\n");
 };
 
-export const outlineUser = (brief: ScriptBrief): string =>
+export const outlineUser = (brief: ScriptBrief, attachedPdfs: number): string =>
   [
-    briefText(brief),
+    briefText(brief, attachedPdfs),
     "",
     "まず構成を決めてください。sections の key は greeting、overview、<トピックid>:premise、<トピックid>:detail、" +
       "<トピックid>:deepDive、closing の順。各セクションで伝える要点（points）と scene を選びます。",
@@ -112,12 +121,13 @@ export const outlineUser = (brief: ScriptBrief): string =>
 
 export const draftUser = (
   brief: ScriptBrief,
+  attachedPdfs: number,
   outline: Outline,
   violations: ReadonlyArray<Violation>,
   previous?: Draft,
 ): string =>
   [
-    briefText(brief),
+    briefText(brief, attachedPdfs),
     "",
     "構成:",
     JSON.stringify(outline),

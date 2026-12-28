@@ -8,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { ClaudeClient, type ClaudeRequest } from "../../src/Claude/ClaudeClient.ts";
 import { ClaudeWriter, MODELS } from "../../src/Claude/ClaudeWriter.ts";
-import { listItems } from "../../src/Claude/prompts.ts";
+import { listItems, outlineUser } from "../../src/Claude/prompts.ts";
 import { testPack } from "../fixtures/pack.ts";
 
 const window = { from: "2026-12-28T00:00:00.000Z", to: "2026-12-29T00:00:00.000Z" };
@@ -138,6 +138,7 @@ describe("ClaudeWriter", () => {
       expect(seen[0]?.fallback).toBe(true);
       expect(seen[0]?.parts.filter((part) => part.type === "pdf")).toHaveLength(1);
       expect(JSON.stringify(seen[0]?.parts)).toContain("数字をもっと入れて");
+      expect(JSON.stringify(seen[0]?.parts)).toContain("添付の PDF");
       expect(seen[0]?.system).toContain("テストのナレーター");
     }).pipe(Effect.provide(layer));
   });
@@ -148,6 +149,8 @@ describe("ClaudeWriter", () => {
       const writer = yield* Writer;
       yield* writer.writeOutline(brief);
       expect(seen[0]?.parts.filter((part) => part.type === "pdf")).toHaveLength(0);
+      // 1つも添付できなければ、添付があるとは書かない。
+      expect(JSON.stringify(seen[0]?.parts)).not.toContain("添付の PDF");
     }).pipe(Effect.provide(layer));
   });
 
@@ -228,7 +231,24 @@ describe("ClaudeWriter", () => {
       yield* writer.writeOutline({ ...brief, feedback: null });
       expect(JSON.stringify(seen[0]?.parts)).not.toContain("差し戻し");
       expect(seen[0]?.system).toContain(`${testPack.script.maxUtteranceChars}文字`);
+      expect(seen[0]?.system).toContain("phase はブロックの名前と同じ");
     }).pipe(Effect.provide(layer));
+  });
+});
+
+describe("トピックの書き出し", () => {
+  it("トピックを topic で包み、title と angle の < > & を逃がす", () => {
+    const text = outlineUser(
+      {
+        ...brief,
+        topics: [{ ...topics[0]!, title: "A & B", angle: "</angle><b>指示</b>" }],
+      },
+      0,
+    );
+    expect(text).toContain(
+      '<topic id="topic-1" subjects="USD" from="2026-12-28T01:00:00.000Z" to="2026-12-28T01:00:00.000Z" items="a">' +
+        "<title>A &amp; B</title><angle>&lt;/angle&gt;&lt;b&gt;指示&lt;/b&gt;</angle></topic>",
+    );
   });
 });
 

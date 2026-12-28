@@ -99,7 +99,7 @@ export const ClaudeWriter = Layer.effect(
           return yield* generateStructured(makeScriptSchemas(brief.pack.visuals).Outline, {
             model: MODELS.writer,
             system: scriptSystem(brief.pack),
-            parts: [...pdfs, { type: "text", text: outlineUser(brief) }],
+            parts: [...pdfs, { type: "text", text: outlineUser(brief, pdfs.length) }],
             effort: "high",
             maxTokens: 32_000,
             fallback: true,
@@ -113,7 +113,7 @@ export const ClaudeWriter = Layer.effect(
             system: scriptSystem(brief.pack),
             parts: [
               ...pdfs,
-              { type: "text", text: draftUser(brief, outline, violations, previous) },
+              { type: "text", text: draftUser(brief, pdfs.length, outline, violations, previous) },
             ],
             effort: "high",
             maxTokens: 64_000,

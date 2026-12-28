@@ -15,6 +15,42 @@ const objects = (node: unknown): Array<Record<string, unknown>> => {
 /** v に入れたスキーマを変換する関数（toThrow に渡す）。 */
 const convert = (v: Schema.Top) => () => toClaudeJsonSchema(Schema.Struct({ v }));
 
+/** スキーマの中の anyOf の数と、required に無いプロパティ（省略できるキー）の数を数える。 */
+const complexity = (node: unknown): { anyOf: number; optional: number } => {
+  if (Array.isArray(node)) {
+    return node
+      .map(complexity)
+      .reduce((a, b) => ({ anyOf: a.anyOf + b.anyOf, optional: a.optional + b.optional }), {
+        anyOf: 0,
+        optional: 0,
+      });
+  }
+  if (node === null || typeof node !== "object") return { anyOf: 0, optional: 0 };
+  const record = node as Record<string, unknown>;
+  const own = { anyOf: Array.isArray(record["anyOf"]) ? 1 : 0, optional: 0 };
+  const properties = record["properties"];
+  if (record["type"] === "object" && properties !== null && typeof properties === "object") {
+    const required = new Set(Array.isArray(record["required"]) ? record["required"] : []);
+    own.optional = Object.keys(properties).filter((key) => !required.has(key)).length;
+  }
+  const children = complexity(Object.values(record));
+  return { anyOf: own.anyOf + children.anyOf, optional: own.optional + children.optional };
+};
+
+describe("台本のスキーマの大きさ", () => {
+  // 構造化出力のスキーマには、省略できるプロパティは24個まで、anyOf は16個までという上限がある
+  // （5.5 世代までのモデルの上限。台本を書く Opus 5.6 はこれに縛られないが、スキーマが膨らみ続けないよう見張る）。
+  it("fx-daily と同じビジュアルの Draft で、省略できるプロパティが24未満、anyOf が16未満", () => {
+    const { Draft } = makeScriptSchemas({
+      scenes: ["price-chart", "headline-card", "key-number"],
+      cues: ["event-marker"],
+    });
+    const counts = complexity(toClaudeJsonSchema(Draft));
+    expect(counts.optional).toBeLessThan(24);
+    expect(counts.anyOf).toBeLessThan(16);
+  });
+});
+
 describe("toClaudeJsonSchema", () => {
   const schema = Schema.Struct({
     n: Schema.Int,

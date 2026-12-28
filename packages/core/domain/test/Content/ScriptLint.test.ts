@@ -129,6 +129,32 @@ describe("lintScript", () => {
     ]);
   });
 
+  it("対象期間は from <= t < to。終端ちょうどの cue は外、チャートの終わりは終端まで許す", () => {
+    const draft = valid();
+    const edge: Draft = {
+      ...draft,
+      script: {
+        ...draft.script,
+        overview: block("overview", {
+          scene: {
+            kind: "price-chart",
+            pair: "USDJPY",
+            tf: "M5",
+            range: { from: window.from, to: window.to },
+          },
+          utterances: [
+            {
+              id: "edge",
+              text: "発表です。",
+              cues: [{ kind: "event-marker", at: window.to, label: "x" }],
+            },
+          ],
+        }),
+      },
+    };
+    expect(lint(edge)).toEqual(["time-range script.overview.utterances[0].cues[0]"]);
+  });
+
   it("参照記事に無い itemId は item-ref、トピックと合わない通貨は subject", () => {
     const draft = valid();
     const [premise, detail, deepDive] = draft.script.topics[0]!.blocks;

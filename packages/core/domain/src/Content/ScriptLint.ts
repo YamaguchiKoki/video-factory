@@ -53,9 +53,15 @@ export const lintScript = (input: LintInput): Array<Violation> => {
 
   const from = Date.parse(window.from);
   const to = Date.parse(window.to);
+  /** 対象期間は収集（inWindow）と同じ半開区間 from <= t < to。 */
   const within = (iso: string) => {
     const at = Date.parse(iso);
-    return Number.isFinite(at) && at >= from && at <= to;
+    return Number.isFinite(at) && at >= from && at < to;
+  };
+  /** チャートの終わりは区間の端なので、対象期間の終了ちょうどまで許す。 */
+  const withinEnd = (iso: string) => {
+    const at = Date.parse(iso);
+    return Number.isFinite(at) && at > from && at <= to;
   };
   const referenced = new Set(topics.flatMap((topic) => topic.itemIds));
   const sources = items.filter((item) => referenced.has(item.id));
@@ -72,7 +78,7 @@ export const lintScript = (input: LintInput): Array<Violation> => {
       const { range } = scene;
       if (!(
         within(range.from) &&
-        within(range.to) &&
+        withinEnd(range.to) &&
         Date.parse(range.from) < Date.parse(range.to)
       )) {
         add(
