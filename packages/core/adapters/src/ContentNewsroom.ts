@@ -50,19 +50,25 @@ const toStageFailure = (error: HandlerFailure): StageFailure => {
   }
 };
 
-/** 1つのソースの結果。失敗したソースも status に記録し、values は空にする。 */
+/**
+ * 1つのソースの結果。失敗したソースも status に記録し、values は空にする。
+ * status.count はソースが返した件数（対象期間での絞り込みと重複除去の前）。
+ * transient は失敗が一時的か（成功したソースと、plugin が無いソースは false）。成果物には書かない。
+ */
 interface SourceResult<A> {
   readonly status: SourceStatus;
   readonly values: ReadonlyArray<A>;
+  readonly transient: boolean;
 }
 
 type SourceRun<A> = (
   source: SourceConfig,
 ) => Effect.Effect<ReadonlyArray<A>, SourceFailure, HttpFetch>;
 
-const failed = <A>(source: SourceConfig, error: string): SourceResult<A> => ({
+const failed = <A>(source: SourceConfig, error: string, transient: boolean): SourceResult<A> => ({
   status: { source: source.name, ok: false, count: 0, error },
   values: [],
+  transient,
 });
 
 const sourcesOf = (pack: GenrePack, role: SourceConfig["role"]) =>
@@ -93,7 +99,9 @@ export const ContentNewsroom = Newsroom.toLayer(
         const plugin = findPlugin(plugins, source.kind);
         const run = plugin === undefined ? undefined : pick(plugin);
         if (run === undefined) {
-          return failed<A>(source, `no plugin for ${source.kind} (${source.role})`);
+          const error = `no plugin for ${source.kind} (${source.role})`;
+          yield* Effect.logWarning(`source ${source.name} failed: ${error}`);
+          return failed<A>(source, error, false);
         }
         const result = yield* run(source).pipe(
           Effect.provideService(HttpFetch, http),
@@ -101,11 +109,13 @@ export const ContentNewsroom = Newsroom.toLayer(
         );
         if (Result.isFailure(result)) {
           yield* Effect.logWarning(`source ${source.name} failed: ${result.failure.message}`);
-          return failed<A>(source, result.failure.message);
+          return failed<A>(source, result.failure.message, result.failure.transient);
         }
         return {
+          // count は取得した件数（期間の絞り込みと重複除去の前）。
           status: { source: source.name, ok: true, count: result.success.length },
           values: result.success,
+          transient: false,
         };
       });
 
@@ -129,7 +139,11 @@ export const ContentNewsroom = Newsroom.toLayer(
             const summary = news
               .map(({ status }) => `${status.source}=${status.error ?? status.count}`)
               .join(", ");
-            return yield* permanent(`no news collected: ${summary}`);
+            // どれも成功せず、失敗がすべて一時的ならリトライに任せる。記事が期間内に無い、
+            // または恒久的な失敗が1つでもあれば、リトライしても変わらないので恒久的な失敗。
+            const transient =
+              news.length > 0 && news.every((result) => !result.status.ok && result.transient);
+            return yield* new StageFailure({ reason: `no news collected: ${summary}`, transient });
           }
           // context の失敗は status に残すだけ（台本は context 無しでも書ける）。
           const context = yield* Effect.forEach(

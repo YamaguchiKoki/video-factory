@@ -54,33 +54,38 @@ const goodDraft = (): Draft => ({
   },
 });
 
+type NewsMode = "ok" | "fail" | "flaky" | "empty";
+
 interface Options {
-  readonly newsA?: "ok" | "fail" | "empty";
-  readonly newsB?: "ok" | "fail" | "empty";
+  readonly newsA?: NewsMode;
+  readonly newsB?: NewsMode;
   readonly drafts?: Array<Draft>;
   readonly candidates?: number;
   readonly contextFails?: boolean;
   readonly proposeFailure?: WriterFailure;
+  readonly draftFailure?: WriterFailure;
 }
+
+/** テスト用の news ソース。mode で成功・失敗・空を切り替える。 */
+const news = (name: string, mode: NewsMode = "ok") =>
+  mode === "fail" || mode === "flaky"
+    ? Effect.fail(new SourceFailure({ source: name, transient: mode === "flaky", message: "down" }))
+    : Effect.succeed(
+        mode === "empty"
+          ? []
+          : name === "News A"
+            ? [
+                item("a", name, "Dollar rises on jobs", "2026-12-28T01:00:00.000Z"),
+                item("old", name, "Old story", "2026-12-27T01:00:00.000Z"),
+              ]
+            : [
+                item("b", name, "Yen falls after BOJ", "2026-12-28T02:00:00.000Z"),
+                item("dup", name, "Dollar rises on jobs", "2026-12-28T03:00:00.000Z"),
+              ],
+      );
 
 const setup = (options: Options = {}) => {
   const calls = { violations: [] as Array<number>, feedback: [] as Array<string | null> };
-  const news = (name: string, mode: "ok" | "fail" | "empty" = "ok") =>
-    mode === "fail"
-      ? Effect.fail(new SourceFailure({ source: name, transient: false, message: "down" }))
-      : Effect.succeed(
-          mode === "empty"
-            ? []
-            : name === "News A"
-              ? [
-                  item("a", name, "Dollar rises on jobs", "2026-12-28T01:00:00.000Z"),
-                  item("old", name, "Old story", "2026-12-27T01:00:00.000Z"),
-                ]
-              : [
-                  item("b", name, "Yen falls after BOJ", "2026-12-28T02:00:00.000Z"),
-                  item("dup", name, "Dollar rises on jobs", "2026-12-28T03:00:00.000Z"),
-                ],
-        );
   const plugins: Array<SourcePlugin> = [
     {
       kind: "fake-news",
@@ -133,6 +138,7 @@ const setup = (options: Options = {}) => {
     writeDraft: (brief, _outline, violations) => {
       calls.violations.push(violations.length);
       expect(brief.contexts.map((context) => context.subject)).toEqual(["USD"]);
+      if (options.draftFailure !== undefined) return Effect.fail(options.draftFailure);
       const next = drafts.shift();
       return next === undefined
         ? Effect.fail(new WriterFailure({ reason: "no more drafts", transient: false }))
@@ -180,7 +186,7 @@ describe("ContentNewsroom", () => {
         const newsroom = yield* Newsroom;
         const store = yield* ArtifactStore;
         const { artifacts } = yield* newsroom.collect(args);
-        expect(Object.keys(artifacts).sort()).toEqual(["collect.context", "collect.items"]);
+        expect(Object.keys(artifacts).toSorted()).toEqual(["collect.context", "collect.items"]);
         const collected = JSON.parse((yield* store.getText(artifacts["collect.items"]!))!);
         expect(collected.items.map((i: NewsItem) => i.id)).toEqual(["a", "b"]);
         expect(collected.statuses).toEqual([
@@ -215,6 +221,7 @@ describe("ContentNewsroom", () => {
     Effect.gen(function* () {
       for (const options of [
         { newsA: "fail", newsB: "fail" },
+        { newsA: "flaky", newsB: "fail" },
         { newsA: "empty", newsB: "empty" },
       ] as const) {
         const { layer } = setup(options);
@@ -228,6 +235,17 @@ describe("ContentNewsroom", () => {
       }
     }),
   );
+
+  it.effect("collect: news ソースが全部一時的に失敗したら、一時的な StageFailure", () => {
+    const { layer } = setup({ newsA: "flaky", newsB: "flaky" });
+    return run(
+      Effect.gen(function* () {
+        const failure = yield* (yield* Newsroom).collect(args).pipe(Effect.flip);
+        expect(failure).toMatchObject({ _tag: "StageFailure", transient: true });
+      }),
+      layer,
+    );
+  });
 
   it.effect("select: 候補を点数順に選び、足りなければ恒久的な StageFailure", () =>
     Effect.gen(function* () {
@@ -276,7 +294,7 @@ describe("ContentNewsroom", () => {
           revision: 2,
           feedback: "直して",
         });
-        expect(Object.keys(artifacts).sort()).toEqual([
+        expect(Object.keys(artifacts).toSorted()).toEqual([
           "script.lint-r2",
           "script.r2",
           "script.short-r2",
@@ -351,6 +369,50 @@ describe("ContentNewsroom", () => {
       }
     }),
   );
+
+  it.effect("write: Writer の一時的な失敗は、一時的な StageFailure になる", () => {
+    const { layer } = setup({
+      draftFailure: new WriterFailure({ reason: "rate limited", transient: true }),
+    });
+    return run(
+      Effect.gen(function* () {
+        const newsroom = yield* Newsroom;
+        const collected = yield* newsroom.collect(args);
+        const selected = yield* newsroom.select({ ...args, inputs: collected.artifacts });
+        const inputs = { ...collected.artifacts, ...selected.artifacts };
+        const failure = yield* newsroom
+          .write({ ...args, inputs, revision: 1, feedback: null })
+          .pipe(Effect.flip);
+        expect(failure).toMatchObject({
+          _tag: "StageFailure",
+          reason: "rate limited",
+          transient: true,
+        });
+      }),
+      layer,
+    );
+  });
+
+  it.effect("write: collect.context が inputs に無ければ、恒久的な StageFailure", () => {
+    const { layer } = setup();
+    return run(
+      Effect.gen(function* () {
+        const newsroom = yield* Newsroom;
+        const collected = yield* newsroom.collect(args);
+        const selected = yield* newsroom.select({ ...args, inputs: collected.artifacts });
+        const { "collect.context": _dropped, ...rest } = {
+          ...collected.artifacts,
+          ...selected.artifacts,
+        };
+        const failure = yield* newsroom
+          .write({ ...args, inputs: rest, revision: 1, feedback: null })
+          .pipe(Effect.flip);
+        expect(failure).toMatchObject({ _tag: "StageFailure", transient: false });
+        expect(failure.reason).toContain("collect.context");
+      }),
+      layer,
+    );
+  });
 
   it.effect("前のステージの成果物が無ければ、恒久的な StageFailure", () => {
     const { layer } = setup();
