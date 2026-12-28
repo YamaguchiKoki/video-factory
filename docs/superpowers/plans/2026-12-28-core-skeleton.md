@@ -5261,6 +5261,8 @@ git commit -m "feat(pipeline): Worker（cron・運用 API・手動起動・ジ�
 
 ### Task 13: dev への配備と spike 4 の E2E
 
+> **実施結果:** 実際の手順と結果は `docs/runbooks/dev-e2e.md` にある。実施の途中で、Access をダッシュボードの手作業から alchemy のスタックに移した。Worker 全体を守り、`/jobs/callback` だけを bypass にする。Worker は JWT を自前で検証せず `ctx.access` を見るので、本タスクに書いた `ACCESS_ISSUER` / `ACCESS_AUD` と jose による検証は使っていない。
+
 **Files:**
 - Modify: `docs/superpowers/specs/2026-12-28-video-factory-design.md`（§11 の spike 4 の結果）
 - Create: `docs/runbooks/dev-e2e.md`

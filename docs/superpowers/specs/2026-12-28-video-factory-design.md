@@ -113,7 +113,8 @@ Saga はジョブからの完了 signal を `DurableDeferred` で待つ。20〜4
 | R2 | 成果物（`runs/{runId}/...`）、TTS キャッシュ、市場データキャッシュ |
 | Containers（`apps/renderer`） | `/render`（Remotion）、暫定の `/resolve`（Node 依存のビジュアル解決） |
 | Cron Triggers | パックの schedule による起動 |
-| Secrets | `JOB_TOKEN_SECRET`（ジョブのコールバック用トークンの HMAC 鍵）、`ACCESS_ISSUER` / `ACCESS_AUD`（Cloudflare Access の JWT の検証）。サブプロジェクト2以降で Anthropic / Google / YouTube OAuth リフレッシュトークン / Discord Webhook を追加する |
+| Secrets | `JOB_TOKEN_SECRET`（ジョブのコールバック用トークンの HMAC 鍵）。サブプロジェクト2以降で Anthropic / Google / YouTube OAuth リフレッシュトークン / Discord Webhook を追加する |
+| Access | スタックが2つの Access アプリケーションを作る。Worker 全体（workers.dev とプレビュー URL）を守るもの（許可するメールアドレスは配備時の環境変数 `ACCESS_ALLOWED_EMAIL`）と、`/jobs/callback` だけを通す bypass。Worker は Access が通したリクエストに付く `ctx.access` から操作者を得る。Zero Trust の組織（チームドメイン）はアカウントに1つで変更できないため、スタックでは管理しない |
 
 Containers の上限（2026-12 時点）: 定義済み最大 `standard-4`（4 vCPU / 12 GiB / 20 GB）、カスタムで最大 8 vCPU / 24 GiB / 40 GB。
 
@@ -334,7 +335,7 @@ New → InProgress{stage} ─→ AwaitingReview{revision, candidate} ─┬→ I
 
 Policy は集約の状態を読めないため、イベントに必要な値（attempt、revision、settings 由来のタイムアウト）を載せる。Policy は次の4つ: `EpisodeOrchestration`（Saga の起動・signal・却下時の interrupt）、`ReviewDeadline`、`JobDeadline`、`Notifications`。
 
-運用 API の操作者（`by`）は、当面クライアントが送る値を使う（Access の JWT のメールアドレスで上書きするのはサブプロジェクト2）。
+運用 API の操作者（`by`）は、当面クライアントが送る値を使う（`ctx.access` のメールアドレスで上書きするのはサブプロジェクト2）。
 
 `RequestEpisode` は運用 API（HTTP）に公開しない。クライアントが settings を送れると、レビューのゲートを外せてしまうため。運用者の手動起動は Worker のルート `POST /api/episodes/start`（Access の背後）で受け付ける。受け取るのは `packId` と任意の `tradingDate`（パックのタイムゾーンの暦日）だけで、Worker がパックのレジストリから window（指定した取引日、省略時は直近のセッション終了から `lookbackHours` 遡る）と settings を導き、`trigger: "manual"` で in-process に `RequestEpisode` を送る。未知のパックは 404、取引日の誤り（対象外の曜日、まだ終了していないセッション、7日より前のセッション）は 422、作成済み（`AlreadyRequested`）は 409 を返す。
 
@@ -425,6 +426,7 @@ alchemy.run.ts                スタック定義（stage: dev / prod。stub を�
 2. **`dukascopy-node` の workerd 動作**: 動作すれば `/resolve` を `apps/pipeline` に移す。
 3. **investingLive RSS の取得条件**: ルートの `/feed` は 403。カテゴリ別フィード（`/feed/news/` 等）と UA の条件を確認する。
 4. **alchemy v2 beta の組み合わせ**: Domain（集約 + Saga + DurableDeferred）、R2、Cron、Access を1スタックで動かせること（サブプロジェクト1で実施。ジョブのコールバックは手動で送って確かめる）。Containers の起動とコールバックはサブプロジェクト4で確かめる。
+   - **結果（2026-12-29）**: dev で、手動開始 → レビュー待ち → 承認 → ジョブのコールバック → 公開まで通った（手順と結果は `docs/runbooks/dev-e2e.md`）。Access は、パス単位（`/api`）でも Worker 単位でも workers.dev で効き、パス単位の bypass が Worker 単位の保護より優先されることを確かめた。R2 の成果物の目視と、cron による自動開始は未確認。
 5. **YouTube Data API の制約**: 未監査プロジェクトからのアップロードの公開範囲制限と監査手続き、API でのコメント固定の可否、カスタムサムネイルの要件（チャンネルの確認状態）を公式ドキュメントで確認する。
 
 ### 11.1 未決事項（ユーザー確認）
