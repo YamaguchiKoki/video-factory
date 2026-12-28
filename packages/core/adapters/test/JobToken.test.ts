@@ -15,6 +15,9 @@ const claims: JobClaims = {
 
 const BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
+/** base64url の署名を atob で復号する（atob は末尾の使われないビットを無視する）。 */
+const decode = (text: string) => atob(text.replaceAll("-", "+").replaceAll("_", "/") + "=");
+
 /** 検証が InvalidJobToken で失敗し、その理由を返す（defect なら失敗する）。 */
 const rejectionOf = (secret: string, token: string, now = NOW) =>
   verifyJobToken(secret, token, now).pipe(
@@ -74,7 +77,6 @@ describe("JobToken", () => {
       // 32 バイトの署名は 43 文字で、最後の文字の下位2ビットは使われない。
       const variant = `${signature.slice(0, -1)}${BASE64URL[last ^ 1]}`;
       // atob は使われないビットを無視するので、復号すると同じバイト列になる。
-      const decode = (text: string) => atob(text.replaceAll("-", "+").replaceAll("_", "/") + "=");
       expect(decode(variant)).toBe(decode(signature));
       expect(yield* rejectionOf(SECRET, `${body}.${variant}`)).toBe("malformed");
       expect(yield* rejectionOf(SECRET, `${body}.${signature}A`)).toBe("malformed");
