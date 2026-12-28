@@ -12,7 +12,7 @@ export const normalizeUrl = (raw: string): string => {
   const url = new URL(raw.trim());
   const params = [...url.searchParams.entries()]
     .filter(([name]) => !TRACKING.test(name))
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const path = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname;
   const query = params.length === 0 ? "" : `?${new URLSearchParams(params).toString()}`;
   return `${url.protocol.toLowerCase()}//${url.host.toLowerCase()}${path}${query}`;

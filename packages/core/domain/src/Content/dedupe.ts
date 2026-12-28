@@ -36,7 +36,7 @@ export const dedupeItems = (
   items: ReadonlyArray<NewsItem>,
   threshold: number = DUPLICATE_TITLE_THRESHOLD,
 ): Array<NewsItem> => {
-  const sorted = [...items].sort((a, b) => Date.parse(a.publishedAt) - Date.parse(b.publishedAt));
+  const sorted = items.toSorted((a, b) => Date.parse(a.publishedAt) - Date.parse(b.publishedAt));
   const kept: Array<{ item: NewsItem; tokens: Set<string> }> = [];
   const ids = new Set<string>();
   for (const item of sorted) {

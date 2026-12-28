@@ -15,6 +15,18 @@ const chart = {
   range: { from: "2026-12-28T00:00:00.000Z", to: "2026-12-28T06:00:00.000Z" },
 };
 
+/** greeting の発話に cue を1つ付けた台本。 */
+const withCue = (cue: unknown) => ({
+  title: "t",
+  greeting: {
+    ...block("greeting", headline),
+    utterances: [{ id: "g-1", text: "x", cues: [cue] }],
+  },
+  overview: block("overview", headline),
+  topics: [],
+  closing: block("closing", headline),
+});
+
 describe("makeScriptSchemas", () => {
   const schemas = makeScriptSchemas({ scenes: ["headline-card"], cues: ["event-marker"] });
 
@@ -46,16 +58,6 @@ describe("makeScriptSchemas", () => {
   });
 
   it("パックで有効でない cue 種別は拒否する", () => {
-    const withCue = (cue: unknown) => ({
-      title: "t",
-      greeting: {
-        ...block("greeting", headline),
-        utterances: [{ id: "g-1", text: "x", cues: [cue] }],
-      },
-      overview: block("overview", headline),
-      topics: [],
-      closing: block("closing", headline),
-    });
     const marker = { kind: "event-marker", at: "2026-12-28T01:30:00.000Z", label: "l" };
     expect(Schema.decodeUnknownSync(schemas.Script)(withCue(marker)).title).toBe("t");
     expect(() =>

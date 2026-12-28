@@ -139,8 +139,11 @@ const build = (
 };
 
 // 全種別で組んだスキーマがインターフェースと食い違ったら、ここで型エラーになる（キャストなし）。
-const _full: ScriptSchemas = build(Object.values(sceneKinds), Object.values(cueKinds));
-void _full;
+const fullSchemasDriftGuard: ScriptSchemas = build(
+  Object.values(sceneKinds),
+  Object.values(cueKinds),
+);
+void fullSchemasDriftGuard;
 
 /**
  * パックで有効なビジュアル種別だけを許す台本のスキーマを作る（全体 spec §4.4 の原則3）。
