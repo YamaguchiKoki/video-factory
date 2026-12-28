@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import { plannedRequests } from "../src/cron.ts";
+import * as Effect from "effect/Effect";
+import { plannedRequests, requestEach } from "../src/cron.ts";
 
 describe("plannedRequests", () => {
   it("開始すべきパックについて RequestEpisode の入力を作る", () => {
@@ -21,4 +22,21 @@ describe("plannedRequests", () => {
   it("開始時刻でなければ空", () => {
     expect(plannedRequests(new Date("2026-12-24T20:00:00Z"))).toEqual([]);
   });
+});
+
+describe("requestEach", () => {
+  it.effect("1つのパックが失敗しても、残りのパックを起動する", () =>
+    Effect.gen(function* () {
+      const sent: Array<string> = [];
+      const inputs = ["a", "b", "c"].map((id) => ({ runId: id }));
+      yield* requestEach(inputs, (input) =>
+        input.runId === "a"
+          ? Effect.fail("boom")
+          : input.runId === "b"
+            ? Effect.die("defect")
+            : Effect.sync(() => void sent.push(input.runId)),
+      );
+      expect(sent).toEqual(["c"]);
+    }),
+  );
 });

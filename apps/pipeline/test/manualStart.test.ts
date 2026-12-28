@@ -70,4 +70,14 @@ describe("manualRequest", () => {
       }),
     ).toEqual({ _tag: "InvalidTradingDate", reason: "session has not closed yet" });
   });
+
+  it("7日より前の取引日は InvalidTradingDate", () => {
+    expect(manualRequest(AFTER_CLOSE, { packId: "fx-daily", tradingDate: "2026-12-16" })).toEqual({
+      _tag: "InvalidTradingDate",
+      reason: "session is too old",
+    });
+    expect(
+      manualRequest(AFTER_CLOSE, { packId: "fx-daily", tradingDate: "2026-12-18" }),
+    ).toMatchObject({ _tag: "Request", input: { runId: "fx-daily:2026-12-18" } });
+  });
 });

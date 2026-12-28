@@ -44,6 +44,8 @@ export const StubStudio = Studio.toLayer(
       narrate: ({ runId }) => put(runId, "voice.narration"),
       resolveVisuals: ({ runId }) => put(runId, "visuals.resolved"),
       // 本物のコンテナの代わりに、コールバックに使うトークンをログに出す（dev の E2E で手動で叩く）。
+      // dev 専用: トークンは結果を記録できる資格情報なので、本物のコンテナに置き換えるとき
+      // （サブプロジェクト4）にこのログは必ず消す。
       startRender: ({ runId, attempt, job, jobAttempt }) =>
         signJobToken(Redacted.value(secret), {
           runId,

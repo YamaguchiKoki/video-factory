@@ -1,4 +1,5 @@
 import type { RequestEpisode } from "@vf/domain/Episode/RequestEpisode.command";
+import * as Effect from "effect/Effect";
 import { planEpisodeStart } from "@vf/domain/Schedule/planEpisodeStart";
 import { packs } from "./packs.ts";
 
@@ -20,3 +21,21 @@ export const plannedRequests = (now: Date): ReadonlyArray<RequestInput> =>
           },
         ];
   });
+
+/**
+ * 入力ごとに `send` を実行する。1つの失敗（defect を含む）はログに出して、残りを続ける。
+ */
+export const requestEach = <I extends { readonly runId: string }, E, R>(
+  inputs: ReadonlyArray<I>,
+  send: (input: I) => Effect.Effect<unknown, E, R>,
+): Effect.Effect<void, never, R> =>
+  Effect.forEach(
+    inputs,
+    (input) =>
+      send(input).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logError(`cron failed to request ${input.runId}`, cause),
+        ),
+      ),
+    { discard: true },
+  );

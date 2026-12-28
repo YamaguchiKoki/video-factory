@@ -6,6 +6,8 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
+/** 先にトークンだけを読む（認証の前に、結果の形を調べない）。 */
+const CallbackToken = Schema.Struct({ token: Schema.String });
 export const CallbackBody = Schema.Struct({ token: Schema.String, result: JobResult });
 
 /** RecordJobResult の入力。 */
@@ -27,20 +29,21 @@ export interface JobCallbackOptions<R> {
 }
 
 /**
- * `POST /jobs/callback`。署名トークンで認証する（Access の外）。
- * 本文の誤りは 400、トークンの不正は 401、秘密鍵の誤り（設定の誤り）と記録の失敗は
+ * `POST /jobs/callback`。署名トークンで認証する（Access の外）。トークンを検証してから
+ * 結果を読む。本文やトークンの欄が読めなければ 400、トークンの不正は 401、秘密鍵の誤り（設定の誤り）と記録の失敗は
  * ログに出して 500 にする。
  */
 export const handleJobCallback = <R>(options: JobCallbackOptions<R>) =>
   Effect.gen(function* () {
-    const body = yield* options.body.pipe(
-      Effect.flatMap(Schema.decodeUnknownEffect(CallbackBody)),
+    const raw = yield* options.body.pipe(Effect.option);
+    if (raw._tag === "None") return HttpServerResponse.text("bad request", { status: 400 });
+    const tokenOnly = yield* Schema.decodeUnknownEffect(CallbackToken)(raw.value).pipe(
       Effect.option,
     );
-    if (body._tag === "None") return HttpServerResponse.text("bad request", { status: 400 });
+    if (tokenOnly._tag === "None") return HttpServerResponse.text("bad request", { status: 400 });
     const verified = yield* verifyJobToken(
       Redacted.value(options.secret),
-      body.value.token,
+      tokenOnly.value.token,
       options.nowSeconds,
     ).pipe(
       Effect.map((claims) => ({ _tag: "Valid" as const, claims })),
@@ -62,6 +65,8 @@ export const handleJobCallback = <R>(options: JobCallbackOptions<R>) =>
       return HttpServerResponse.text("internal error", { status: 500 });
     }
     const { claims } = verified;
+    const body = yield* Schema.decodeUnknownEffect(CallbackBody)(raw.value).pipe(Effect.option);
+    if (body._tag === "None") return HttpServerResponse.text("bad request", { status: 400 });
     const recorded = yield* options
       .record({
         runId: RunId.make(claims.runId),

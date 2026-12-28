@@ -1,11 +1,11 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as DomainCloudflare from "@alchemy.run/domain/Cloudflare";
-import type * as Model from "@alchemy.run/domain/Model";
+import * as Model from "@alchemy.run/domain/Model";
 import { LogNotifier } from "@vf/adapters/LogNotifier";
 import { JobsApi } from "@vf/domain/JobsApi.api";
 import { OperatorApi } from "@vf/domain/OperatorApi.api";
 import { VideoFactory, VideoFactoryHandlers } from "@vf/domain/VideoFactory.model";
-import * as Config from "effect/Config";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as Etag from "effect/http/Etag";
@@ -14,12 +14,13 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
-import { makeAccessVerifier } from "./AccessAuth.ts";
-import { plannedRequests } from "./cron.ts";
+import { AccessConfig, makeAccessVerifier } from "./AccessAuth.ts";
+import { plannedRequests, requestEach } from "./cron.ts";
 import { handleJobCallback } from "./JobCallback.ts";
 import { JobSecret, JobSecretLive } from "./JobSecret.ts";
 import { PipelineApi, PipelineApiLive } from "./OperatorHttp.ts";
 import { R2ArtifactStore } from "./R2ArtifactStore.ts";
+import { route } from "./route.ts";
 import { StubStages } from "./StubStages.ts";
 
 /**
@@ -38,24 +39,26 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
   { main: import.meta.url },
   Effect.gen(function* () {
     // Init で読んだ Config は、配備時に環境変数から読まれて Worker に secret として束縛される。
-    const accessIssuer = yield* Config.String("ACCESS_ISSUER");
-    const accessAudience = yield* Config.String("ACCESS_AUD");
+    // 誤った値は設定エラーにして、配備の時点で止める。
+    const access = yield* AccessConfig;
     const jobSecret = yield* JobSecret;
-    const verifyOperator = makeAccessVerifier({ issuer: accessIssuer, audience: accessAudience });
-    // fetch の中で in-process のクライアントを作るために、ホストしたモデルを捕まえておく
-    // （運用 API の handlers もリクエストごとに要求する）。
-    const hosted = yield* Effect.context<Model.Internals>();
+    const verifyOperator = makeAccessVerifier(access);
+    // in-process のクライアントと運用 API の handlers は、リクエストごとにホストしたモデルを要求する。
+    // 初期化の context 全体（Scope、MemoMap、ConfigProvider、Logger など）をリクエストに持ち込まない
+    // ように、モデルのサービスだけを取り出して渡す。
+    const hosted = Context.make(Model.Internals, yield* Model.Internals);
 
     // 30分おき: 開始すべき Episode を起動する（同じ runId は AlreadyRequested で冪等）。
     yield* Cloudflare.Workers.cron("*/30 * * * *", (controller) =>
       Effect.gen(function* () {
         const client = yield* OperatorApi.clientInProcess;
-        for (const input of plannedRequests(new Date(controller.scheduledTime))) {
-          yield* client.RequestEpisode(input).pipe(
+        // パックごとに失敗を受け止め、1つの失敗で残りのパックを飛ばさない。
+        yield* requestEach(plannedRequests(new Date(controller.scheduledTime)), (input) =>
+          client.RequestEpisode(input).pipe(
             Effect.tap(() => Effect.logInfo(`requested ${input.runId}`)),
             Effect.catchTag("AlreadyRequested", () => Effect.void),
-          );
-        }
+          ),
+        );
       }).pipe(
         Effect.scoped,
         Effect.catchCause((cause) => Effect.logError("cron failed", cause)),
@@ -74,42 +77,44 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
     return {
       fetch: Effect.gen(function* () {
         const request = yield* HttpServerRequest;
-        const path = new URL(request.url, "http://localhost").pathname;
-
-        // ジョブのコールバック: 署名トークンで認証する（Access の外）。
-        if (path === "/jobs/callback") {
-          if (request.method !== "POST") {
-            return HttpServerResponse.text("method not allowed", { status: 405 });
+        const target = route(request.url, request.method);
+        switch (target._tag) {
+          case "MethodNotAllowed":
+            return HttpServerResponse.text("method not allowed", {
+              status: 405,
+              headers: { allow: target.allow },
+            });
+          // ジョブのコールバック: 署名トークンで認証する（Access の外）。
+          case "JobCallback":
+            return yield* handleJobCallback({
+              secret: jobSecret,
+              body: request.json,
+              nowSeconds: Math.floor(Date.now() / 1000),
+              record: (input) =>
+                JobsApi.clientInProcess.pipe(
+                  Effect.flatMap((jobs) => jobs.RecordJobResult(input)),
+                  Effect.scoped,
+                  Effect.provideContext(hosted),
+                ),
+            });
+          // 運用 API: Cloudflare Access の JWT を検証する（Access の設定漏れに備えて Worker でも確かめる）。
+          case "Api": {
+            const token = request.headers["cf-access-jwt-assertion"];
+            if (typeof token !== "string") {
+              return HttpServerResponse.text("unauthorized", { status: 401 });
+            }
+            const operator = yield* verifyOperator(token).pipe(Effect.option);
+            if (operator._tag === "None") {
+              return HttpServerResponse.text("unauthorized", { status: 401 });
+            }
+            return yield* operatorApp.pipe(
+              Effect.provideContext(hosted),
+              Effect.annotateLogs({ operator: operator.value }),
+            );
           }
-          return yield* handleJobCallback({
-            secret: jobSecret,
-            body: request.json,
-            nowSeconds: Math.floor(Date.now() / 1000),
-            record: (input) =>
-              JobsApi.clientInProcess.pipe(
-                Effect.flatMap((jobs) => jobs.RecordJobResult(input)),
-                Effect.scoped,
-                Effect.provideContext(hosted),
-              ),
-          });
+          case "NotFound":
+            break;
         }
-
-        // 運用 API: Cloudflare Access の JWT を検証する（Access の設定漏れに備えて Worker でも確かめる）。
-        if (path === "/api" || path.startsWith("/api/")) {
-          const token = request.headers["cf-access-jwt-assertion"];
-          if (typeof token !== "string") {
-            return HttpServerResponse.text("unauthorized", { status: 401 });
-          }
-          const operator = yield* verifyOperator(token).pipe(Effect.option);
-          if (operator._tag === "None") {
-            return HttpServerResponse.text("unauthorized", { status: 401 });
-          }
-          return yield* operatorApp.pipe(
-            Effect.provideContext(hosted),
-            Effect.annotateLogs({ operator: operator.value }),
-          );
-        }
-
         return HttpServerResponse.text("Not Found", { status: 404 });
       }).pipe(Effect.scoped),
     };

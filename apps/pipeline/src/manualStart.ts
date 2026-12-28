@@ -19,8 +19,16 @@ export type ManualStartResult =
   | { readonly _tag: "UnknownPack"; readonly packId: string }
   | {
       readonly _tag: "InvalidTradingDate";
-      readonly reason: "not a session day" | "session has not closed yet" | "no recent session";
+      readonly reason:
+        | "not a session day"
+        | "session has not closed yet"
+        | "session is too old"
+        | "no recent session";
     };
+
+/** 手動で起動できる、いちばん古いセッション終了（いまからの日数）。 */
+export const MAX_AGE_DAYS = 7;
+const DAY = 24 * 60 * 60 * 1000;
 
 /**
  * 手動起動の RequestEpisode 入力を作る。window はパックのスケジュールから導き、
@@ -41,6 +49,9 @@ export const manualRequest = (now: Date, start: ManualStart): ManualStartResult 
     if (close === null) return { _tag: "InvalidTradingDate", reason: "not a session day" };
     if (close.getTime() > now.getTime()) {
       return { _tag: "InvalidTradingDate", reason: "session has not closed yet" };
+    }
+    if (now.getTime() - close.getTime() > MAX_AGE_DAYS * DAY) {
+      return { _tag: "InvalidTradingDate", reason: "session is too old" };
     }
     tradingDate = start.tradingDate;
     closeAt = close;

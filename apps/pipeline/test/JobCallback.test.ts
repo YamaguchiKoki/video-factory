@@ -77,9 +77,9 @@ describe("handleJobCallback", () => {
     }),
   );
 
-  it.effect("本文の形が違えば 400", () =>
+  it.effect("トークンが無い本文は 400", () =>
     Effect.gen(function* () {
-      expect((yield* call({ token: "x" })).status).toBe(400);
+      expect((yield* call({ result: RESULT })).status).toBe(400);
       expect((yield* call("not json object")).status).toBe(400);
     }),
   );
@@ -92,6 +92,22 @@ describe("handleJobCallback", () => {
         { record: () => Effect.fail("boom") },
       );
       expect(status).toBe(500);
+    }),
+  );
+
+  it.effect("トークンを先に検証する: 不正なトークンなら、結果の形が違っても 401", () =>
+    Effect.gen(function* () {
+      expect((yield* call({ token: "garbage", result: { _tag: "Nope" } })).status).toBe(401);
+      expect((yield* call({ token: "garbage" })).status).toBe(401);
+    }),
+  );
+
+  it.effect("正しいトークンでも結果の形が違えば 400 で、記録しない", () =>
+    Effect.gen(function* () {
+      const token = yield* tokenFor();
+      const { status, recorded } = yield* call({ token, result: { _tag: "Nope" } });
+      expect(status).toBe(400);
+      expect(recorded).toEqual([]);
     }),
   );
 });
