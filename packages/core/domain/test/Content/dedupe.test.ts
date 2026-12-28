@@ -27,6 +27,10 @@ describe("titleTokens / jaccard", () => {
     expect(jaccard(titleTokens("usd jumps"), titleTokens("USD jumps"))).toBe(1);
     expect(jaccard(titleTokens("usd jumps"), titleTokens("gold falls"))).toBe(0);
   });
+
+  it("どちらも空の集合なら 0", () => {
+    expect(jaccard(new Set(), new Set())).toBe(0);
+  });
 });
 
 describe("inWindow", () => {
@@ -57,5 +61,21 @@ describe("dedupeItems", () => {
       item("c", "Gold slides as dollar firms", "2026-12-28T01:10:00.000Z"),
     ];
     expect(dedupeItems(items).map((i) => i.id)).toEqual(["a", "c"]);
+  });
+
+  it("類似度がちょうど 0.8（4語が共通、全体で5語）なら重複として捨てる（閾値は以上で判定）", () => {
+    const items = [
+      item("a", "alpha beta gamma delta", "2026-12-28T01:00:00.000Z"),
+      item("b", "alpha beta gamma delta epsilon", "2026-12-28T01:05:00.000Z"),
+    ];
+    expect(dedupeItems(items).map((i) => i.id)).toEqual(["a"]);
+  });
+
+  it("類似度が 0.75（3語が共通、全体で4語）なら別の記事として残す", () => {
+    const items = [
+      item("a", "alpha beta gamma", "2026-12-28T01:00:00.000Z"),
+      item("b", "alpha beta gamma delta", "2026-12-28T01:05:00.000Z"),
+    ];
+    expect(dedupeItems(items).map((i) => i.id)).toEqual(["a", "b"]);
   });
 });

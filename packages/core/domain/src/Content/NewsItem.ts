@@ -5,6 +5,7 @@ export const NewsItem = Schema.Struct({
   id: Schema.String,
   source: Schema.String,
   url: Schema.String,
+  /** 解析できる ISO-8601（UTC）であること（ソースのプラグインが読めない日時の記事を捨てる）。 */
   publishedAt: Schema.String,
   title: Schema.String,
   summary: Schema.String,
