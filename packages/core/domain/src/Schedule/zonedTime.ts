@@ -66,7 +66,10 @@ export const localDateOf = (
 };
 
 /** 暦日を `days` 日ずらす（タイムゾーンに依存しない暦の計算）。 */
-export const addDays = (date: LocalDate, days: number): LocalDate & { readonly weekday: number } => {
+export const addDays = (
+  date: LocalDate,
+  days: number,
+): LocalDate & { readonly weekday: number } => {
   const shifted = new Date(Date.UTC(date.year, date.month - 1, date.day + days));
   const utcDay = shifted.getUTCDay();
   return {

@@ -10,7 +10,16 @@
           "error",
           {
             "patterns": [
-              { "group": ["@alchemy.run/cloudflare*", "@vf/adapters*", "@vf/pipeline*", "@vf/genre-*", "@vf/plugin-*"], "message": "core/domain は @alchemy.run/domain と effect にのみ依存する" }
+              {
+                "group": [
+                  "@alchemy.run/cloudflare*",
+                  "@vf/adapters*",
+                  "@vf/pipeline*",
+                  "@vf/genre-*",
+                  "@vf/plugin-*"
+                ],
+                "message": "core/domain は @alchemy.run/domain と effect にのみ依存する"
+              }
             ]
           }
         ]
@@ -21,7 +30,14 @@
       "rules": {
         "no-restricted-imports": [
           "error",
-          { "patterns": [{ "group": ["@vf/pipeline*", "@vf/genre-*"], "message": "apps / genres に依存してはいけない" }] }
+          {
+            "patterns": [
+              {
+                "group": ["@vf/pipeline*", "@vf/genre-*"],
+                "message": "apps / genres に依存してはいけない"
+              }
+            ]
+          }
         ]
       }
     }

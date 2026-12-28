@@ -28,13 +28,19 @@ describe("GenrePack", () => {
 
   it("時刻が HH:mm でなければ拒否する", () => {
     expect(() =>
-      Schema.decodeUnknownSync(GenrePack)({ ...valid, schedule: { ...valid.schedule, time: "5pm" } }),
+      Schema.decodeUnknownSync(GenrePack)({
+        ...valid,
+        schedule: { ...valid.schedule, time: "5pm" },
+      }),
     ).toThrow();
   });
 
   it("曜日が 1〜7 の外なら拒否する", () => {
     expect(() =>
-      Schema.decodeUnknownSync(GenrePack)({ ...valid, schedule: { ...valid.schedule, weekdays: [0] } }),
+      Schema.decodeUnknownSync(GenrePack)({
+        ...valid,
+        schedule: { ...valid.schedule, weekdays: [0] },
+      }),
     ).toThrow();
   });
 });
