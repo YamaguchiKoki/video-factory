@@ -248,7 +248,7 @@ Cue    = パックで有効なキュー種別の判別共用体
 - 管理 UI（`apps/pipeline` の Static Assets）でトピック・台本・lint 結果を表示する。UI はサブプロジェクト2で作り、サブプロジェクト1では運用 API（HTTP + OpenAPI、Cloudflare Access の背後）だけを提供する。
 - 操作: **承認** / **差し戻し**（コメント付き。同じ Saga 内で Script のみ再実行、Collect・Select の結果は再利用） / **却下**。
 - 差し戻しのループは revision 番号付きで実装する（§6.4）。`review.maxRevisions` を超える差し戻しは `RevisionLimitReached` で拒否され、運用者が承認か却下を選ぶ（自動で却下にはしない）。
-- `review.timeoutMinutes` 経過時は `review.onTimeout` に従う（既定 `reject`）。Policy が `ExpireReview { revision }` を予約し、まだその revision を待っていれば Episode が `onTimeout` に従って決める。
+- `review.timeoutMinutes` 経過時は `review.onTimeout` に従う（既定 `reject`）。Policy が `ExpireReview { attempt, revision }` を予約し、まだその試行のその revision を待っていれば Episode が `onTimeout` に従って決める。
 - ゲート無効時は即時に承認扱いで進む。
 
 ### 5.5 Voice
@@ -313,7 +313,7 @@ New → InProgress{stage} ─→ AwaitingReview{revision, candidate} ─┬→ I
 | `ApproveScript` | 運用者 | revision、by | `ScriptApproved` | `NotAwaitingReview`、`StaleRevision` |
 | `RequestRevision` | 運用者 | revision、comment、by | `RevisionRequested` | `NotAwaitingReview`、`StaleRevision`、`RevisionLimitReached` |
 | `RejectEpisode` | 運用者 | reason、by | `EpisodeRejected` | `NotRequested`、`AlreadyTerminal` |
-| `ExpireReview` | 予約（ReviewDeadline） | revision | `EpisodeRejected` または `ScriptApproved` | なし |
+| `ExpireReview` | 予約（ReviewDeadline） | attempt、revision | `EpisodeRejected` または `ScriptApproved` | なし |
 | `StartJob` | Saga | attempt、job、jobAttempt | `JobStarted`（deadlineMinutes 付き） | なし |
 | `RecordJobResult` | コールバック | attempt、job、jobAttempt、result | `JobFinished` | なし（古い結果は無視） |
 | `ExpireJob` | 予約（JobDeadline） | attempt、job、jobAttempt | `JobFinished`（一時的失敗） | なし |
@@ -331,7 +331,7 @@ Policy は集約の状態を読めないため、イベントに必要な値（a
 
 - 公開は1 Episode につき最大1回（`EpisodePublished` は高々1件）。
 - 承認・差し戻しは現在の revision に対してのみ有効。
-- `Published` / `Rejected` は終端で、以後どの Command も状態を変えない。`Failed` は `RetryEpisode` でのみ抜けられる。
+- `Published` / `Rejected` は終端で、以後どの Command も状態を変えない。`Failed` は `RetryEpisode` または `RejectEpisode` でのみ抜けられる。
 - revision 数は `review.maxRevisions` を超えない。
 
 ### 6.4 Saga の試行と再開

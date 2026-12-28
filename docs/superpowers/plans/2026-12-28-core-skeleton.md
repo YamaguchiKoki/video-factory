@@ -30,7 +30,7 @@
 
 - §3.3 のポートは、domain から見るとステージ単位の ExternalSystem（Newsroom / Studio / Channel）になる。NewsSource / SignalProvider / VisualResolver などの部品インターフェースは、これらのアダプタの内側（サブプロジェクト2・4）で扱う。
 - §6.2 で、システムが送るコマンド（RecordStageCompleted / MarkFailed / RecordPublished / SubmitForReview / StartJob / RecordJobResult / SubmitForPublish）は reject しない。状態が合わないときは `[]` を返す（何もしない）。ステップと Policy は少なくとも1回は実行され、再実行されうるため。
-- レビューのタイムアウトは `ExpireReview { revision }`（reject しないコマンド）を Policy が予約して実現する。結果は Episode が `onTimeout` に従って決める。
+- レビューのタイムアウトは `ExpireReview { attempt, revision }`（reject しないコマンド）を Policy が予約して実現する。結果は Episode が `onTimeout` に従って決める。
 - ジョブ用に `StartJob` / `RecordJobResult` / `ExpireJob` と、イベント `JobStarted` / `JobFinished` を追加する。
 - `RequestEpisode` は、パックから導いた `EpisodeSettings`（ゲートの有無、タイムアウト、最大差し戻し回数、PublishGate、レンダリングの期限と最大試行回数）を受け取る。domain はパックのレジストリを参照しない。
 - 差し戻しの上限を超えた場合は、`RequestRevision` が `RevisionLimitReached` で拒否される。そのうえで運用者が却下する（自動で却下扱いにはしない）。
@@ -914,6 +914,12 @@ const Progress = {
   revision: Schema.Int,
   completed: Schema.Array(StageRecord),
   job: Schema.NullOr(RunningJob),
+  /** 承認済みの revision。承認後に SubmitForReview が再実行されてもレビューに戻らない。 */
+  approvedRevision: Schema.NullOr(Schema.Int),
+  /** 公開が承認済みか。承認後に SubmitForPublish が再実行されても承認待ちに戻らない。 */
+  publishApproved: Schema.Boolean,
+  /** 最後に起動したジョブの jobAttempt（0 は未起動）。StartJob の再実行を無視するため。 */
+  lastJobAttempt: Schema.Int,
 };
 
 export const EpisodeState = Schema.Union([
@@ -922,16 +928,25 @@ export const EpisodeState = Schema.Union([
   Schema.TaggedStruct("AwaitingReview", { ...Progress, candidate: ArtifactMap }),
   Schema.TaggedStruct("AwaitingPublish", Progress),
   Schema.TaggedStruct("Published", { attempt: Schema.Int, videoIds: Schema.Array(Schema.String) }),
-  Schema.TaggedStruct("Rejected", { attempt: Schema.Int, reason: Schema.String, by: Schema.String }),
+  Schema.TaggedStruct("Rejected", {
+    attempt: Schema.Int,
+    reason: Schema.String,
+    by: Schema.String,
+  }),
   Schema.TaggedStruct("Failed", { ...Progress, stage: Stage, reason: Schema.String }),
 ]);
 export type EpisodeState = typeof EpisodeState.Type;
 
-export type Active = Extract<EpisodeState, { _tag: "InProgress" | "AwaitingReview" | "AwaitingPublish" }>;
+export type Active = Extract<
+  EpisodeState,
+  { _tag: "InProgress" | "AwaitingReview" | "AwaitingPublish" }
+>;
 export type Failed = Extract<EpisodeState, { _tag: "Failed" }>;
 
 export const isActive = (state: EpisodeState): state is Active =>
-  state._tag === "InProgress" || state._tag === "AwaitingReview" || state._tag === "AwaitingPublish";
+  state._tag === "InProgress" ||
+  state._tag === "AwaitingReview" ||
+  state._tag === "AwaitingPublish";
 
 /** 状態の種類をまたいで引き継ぐ進捗。 */
 export const progressOf = (state: Active | Failed) => ({
@@ -942,6 +957,9 @@ export const progressOf = (state: Active | Failed) => ({
   revision: state.revision,
   completed: state.completed,
   job: state.job,
+  approvedRevision: state.approvedRevision,
+  publishApproved: state.publishApproved,
+  lastJobAttempt: state.lastJobAttempt,
 });
 ```
 
@@ -1151,10 +1169,13 @@ import { EpisodeRejected, ScriptApproved } from "./SharedEvents.ts";
 export class ExpireReview extends Domain.Command(
   "ExpireReview",
   {
-    input: { runId: RunId, revision: Schema.Int },
+    input: { runId: RunId, attempt: Schema.Int, revision: Schema.Int },
     events: [EpisodeRejected, ScriptApproved],
   },
-  { description: "レビューの期限。まだその revision を待っていれば onTimeout に従う。予約して使うので拒否しない。" },
+  {
+    description:
+      "レビューの期限。まだその試行のその revision を待っていれば onTimeout に従う。予約して使うので拒否しない。",
+  },
 ) {}
 ```
 
@@ -1365,7 +1386,7 @@ import {
 } from "./RequestRevision.command.ts";
 import { EpisodeRetried, NotFailed, RetryEpisode } from "./RetryEpisode.command.ts";
 import { EpisodeRejected, JobFinished, ScriptApproved } from "./SharedEvents.ts";
-import { nextStage, stagesBefore } from "./Stage.ts";
+import { nextStage, STAGES, stagesBefore } from "./Stage.ts";
 import { StaleRevision } from "./StaleRevision.rejection.ts";
 import { JobStarted, StartJob } from "./StartJob.command.ts";
 import { PublishApprovalRequested, SubmitForPublish } from "./SubmitForPublish.command.ts";
@@ -1444,7 +1465,10 @@ export class Episode extends Domain.Aggregate("Episode", {
         ? [new StageCompleted({ attempt: cmd.attempt, stage: cmd.stage, artifacts: cmd.artifacts })]
         : [],
     SubmitForReview: (s, cmd) =>
-      s._tag === "InProgress" && s.attempt === cmd.attempt && s.revision === cmd.revision
+      s._tag === "InProgress" &&
+      s.attempt === cmd.attempt &&
+      s.revision === cmd.revision &&
+      s.approvedRevision !== cmd.revision
         ? [
             new ScriptSubmittedForReview({
               attempt: s.attempt,
@@ -1480,13 +1504,17 @@ export class Episode extends Domain.Aggregate("Episode", {
       return [new EpisodeRejected({ attempt: s.attempt, reason: cmd.reason, by: cmd.by })];
     },
     ExpireReview: (s, cmd) => {
-      if (s._tag !== "AwaitingReview" || s.revision !== cmd.revision) return [];
+      if (s._tag !== "AwaitingReview" || s.attempt !== cmd.attempt || s.revision !== cmd.revision) {
+        return [];
+      }
       return s.settings.review.onTimeout === "reject"
         ? [new EpisodeRejected({ attempt: s.attempt, reason: "review timed out", by: "timeout" })]
         : [new ScriptApproved({ attempt: s.attempt, revision: s.revision, by: "timeout" })];
     },
+    // このサブプロジェクトのジョブは render だけなので、jobAttempt は1系列で数える。
+    // 2種類目のジョブを足すときは、ジョブごとに最後の jobAttempt を持つ。
     StartJob: (s, cmd) =>
-      s._tag === "InProgress" && s.attempt === cmd.attempt
+      s._tag === "InProgress" && s.attempt === cmd.attempt && cmd.jobAttempt > s.lastJobAttempt
         ? [
             new JobStarted({
               attempt: s.attempt,
@@ -1519,7 +1547,7 @@ export class Episode extends Domain.Aggregate("Episode", {
           ]
         : [],
     SubmitForPublish: (s, cmd) =>
-      s._tag === "InProgress" && s.attempt === cmd.attempt
+      s._tag === "InProgress" && s.attempt === cmd.attempt && !s.publishApproved
         ? [new PublishApprovalRequested({ attempt: s.attempt })]
         : [],
     ApprovePublish: (s, cmd) =>
@@ -1536,7 +1564,11 @@ export class Episode extends Domain.Aggregate("Episode", {
         : [],
     RetryEpisode: (s, cmd) => {
       if (s._tag !== "Failed") return new NotFailed();
-      const resumeFrom = cmd.fromStage ?? s.stage;
+      // 失敗したステージより後からは再開できない（その間のステージが抜けるため）。
+      const resumeFrom =
+        cmd.fromStage !== null && STAGES.indexOf(cmd.fromStage) < STAGES.indexOf(s.stage)
+          ? cmd.fromStage
+          : s.stage;
       const reusable = new Set(stagesBefore(resumeFrom));
       return [
         new EpisodeRetried({
@@ -1561,6 +1593,9 @@ export class Episode extends Domain.Aggregate("Episode", {
       revision: 1,
       completed: [],
       job: null,
+      approvedRevision: null,
+      publishApproved: false,
+      lastJobAttempt: 0,
       stage: "collect" as const,
     }),
     StageCompleted: (s, e) =>
@@ -1577,7 +1612,12 @@ export class Episode extends Domain.Aggregate("Episode", {
         : s,
     ScriptApproved: (s) =>
       s._tag === "AwaitingReview"
-        ? { ...progressOf(s), _tag: "InProgress" as const, stage: "script" as const }
+        ? {
+            ...progressOf(s),
+            _tag: "InProgress" as const,
+            stage: "script" as const,
+            approvedRevision: s.revision,
+          }
         : s,
     RevisionRequested: (s) =>
       s._tag === "AwaitingReview"
@@ -1595,13 +1635,20 @@ export class Episode extends Domain.Aggregate("Episode", {
       by: e.by,
     }),
     JobStarted: (s, e) =>
-      s._tag === "InProgress" ? { ...s, job: { job: e.job, jobAttempt: e.jobAttempt } } : s,
+      s._tag === "InProgress"
+        ? { ...s, job: { job: e.job, jobAttempt: e.jobAttempt }, lastJobAttempt: e.jobAttempt }
+        : s,
     JobFinished: (s) => (s._tag === "InProgress" ? { ...s, job: null } : s),
     PublishApprovalRequested: (s) =>
       s._tag === "InProgress" ? { ...progressOf(s), _tag: "AwaitingPublish" as const } : s,
     PublishApproved: (s) =>
       s._tag === "AwaitingPublish"
-        ? { ...progressOf(s), _tag: "InProgress" as const, stage: "publish" as const }
+        ? {
+            ...progressOf(s),
+            _tag: "InProgress" as const,
+            stage: "publish" as const,
+            publishApproved: true,
+          }
         : s,
     EpisodePublished: (_, e) => ({
       _tag: "Published" as const,
@@ -1621,6 +1668,9 @@ export class Episode extends Domain.Aggregate("Episode", {
       revision: e.revision,
       completed: e.completed,
       job: null,
+      approvedRevision: null,
+      publishApproved: false,
+      lastJobAttempt: 0,
       stage: e.resumeFrom,
     }),
   },
@@ -2383,7 +2433,7 @@ export const ReviewDeadlineLive = ReviewDeadline.toLayer(
   Effect.gen(function* () {
     const episodes = yield* Episode;
     return Effect.fn(function* ({ source, event }) {
-      yield* episodes.schedule(new ExpireReview({ runId: source.id, revision: event.revision }), {
+      yield* episodes.schedule(new ExpireReview({ runId: source.id, attempt: event.attempt, revision: event.revision }), {
         after: Duration.minutes(event.timeoutMinutes),
       });
     });
