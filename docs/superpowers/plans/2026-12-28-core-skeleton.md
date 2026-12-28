@@ -229,11 +229,14 @@ catalog:
 
 型チェックはパッケージごとに `tsc -p .` で行う（project references と `tsc -b` は使わない。`composite` と `noEmit` の組み合わせを避けるため）。パッケージ間の型は、pnpm のワークスペースリンクと各パッケージの `exports`（`./src/*.ts`）で解決される。
 
-`.oxlintrc.json`（domain から基盤・アプリ側への import を禁止し、依存の向きを強制する）:
+`.oxlintrc.json`（domain から基盤・アプリ側への import を禁止し、依存の向きを強制する。パターンは gitignore 形式なので、`@vf/adapters*` のような書き方ではサブパスの import（`@vf/adapters/ArtifactStore`）に一致しない。パッケージ名とその `/**` を並べて書く）:
 ```json
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "categories": { "correctness": "error", "suspicious": "warn" },
+  "categories": {
+    "correctness": "error",
+    "suspicious": "warn"
+  },
   "ignorePatterns": ["**/node_modules/**", ".alchemy/**"],
   "overrides": [
     {
@@ -243,7 +246,21 @@ catalog:
           "error",
           {
             "patterns": [
-              { "group": ["@alchemy.run/cloudflare*", "@vf/adapters*", "@vf/pipeline*", "@vf/genre-*", "@vf/plugin-*"], "message": "core/domain は @alchemy.run/domain と effect にのみ依存する" }
+              {
+                "group": [
+                  "@alchemy.run/cloudflare",
+                  "@alchemy.run/cloudflare/**",
+                  "@vf/*",
+                  "@vf/*/**",
+                  "!@vf/domain",
+                  "!@vf/domain/**",
+                  "jose",
+                  "**/adapters/**",
+                  "**/apps/**",
+                  "**/genres/**"
+                ],
+                "message": "core/domain は @alchemy.run/domain・alchemy・effect と自身にのみ依存する"
+              }
             ]
           }
         ]
@@ -254,11 +271,49 @@ catalog:
       "rules": {
         "no-restricted-imports": [
           "error",
-          { "patterns": [{ "group": ["@vf/pipeline*", "@vf/genre-*"], "message": "apps / genres に依存してはいけない" }] }
+          {
+            "patterns": [
+              {
+                "group": ["@vf/pipeline", "@vf/pipeline/**", "@vf/genre-*", "@vf/genre-*/**"],
+                "message": "apps / genres に依存してはいけない"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["packages/genres/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": [
+                  "@vf/pipeline",
+                  "@vf/pipeline/**",
+                  "@vf/adapters",
+                  "@vf/adapters/**",
+                  "@alchemy.run/cloudflare",
+                  "@alchemy.run/cloudflare/**"
+                ],
+                "message": "genres は core/domain のデータ（GenrePack など）にのみ依存する"
+              }
+            ]
+          }
         ]
       }
     }
-  ]
+  ],
+  "rules": {
+    "no-underscore-dangle": [
+      "warn",
+      {
+        "allow": ["_tag"]
+      }
+    ]
+  }
 }
 ```
 
