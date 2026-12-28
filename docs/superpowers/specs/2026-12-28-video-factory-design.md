@@ -158,7 +158,7 @@ GenrePack {
 - 想定タイムライン（冬時間）: 07:30 JST 開始 → Collect〜Script 約10分 → レビュー最大2時間 → Voice〜Render 約45分。
 - 公開予約時刻 = max(`publishAt`, 完成時刻 + `lateMargin`)。予定より遅れた場合も公開はするが、Notifier で遅延を通知する。
 
-- 実行時の引数で `window` を上書きできる（パックの値は既定値）。
+- 手動起動では取引日を指定できる。`window` と `settings` は常にパックから導き、クライアントは上書きできない（§6.2）。
 - `review.onTimeout` の既定は `reject`（誤情報の自動公開を防ぐ）。`approve` も設定できる。
 - `settings` は `RequestEpisode` の入力としてそのまま Episode に渡る（domain はパックのレジストリを参照しない）。
 
@@ -307,7 +307,7 @@ New → InProgress{stage} ─→ AwaitingReview{revision, candidate} ─┬→ I
 
 | Command | 送り手 | 主な入力 | Event | Rejection |
 |---|---|---|---|---|
-| `RequestEpisode` | cron / 運用者 | runId、packId、window、settings、trigger | `EpisodeRequested` | `AlreadyRequested` |
+| `RequestEpisode` | cron / Worker の手動起動ルート | runId、packId、window、settings、trigger | `EpisodeRequested` | `AlreadyRequested` |
 | `RecordStageCompleted` | Saga | attempt、stage、成果物 | `StageCompleted` | なし |
 | `SubmitForReview` | Saga | attempt、revision、候補 | `ScriptSubmittedForReview`（timeoutMinutes 付き） | なし |
 | `ApproveScript` | 運用者 | revision、by | `ScriptApproved` | `NotAwaitingReview`、`StaleRevision` |
@@ -327,6 +327,8 @@ New → InProgress{stage} ─→ AwaitingReview{revision, candidate} ─┬→ I
 Policy は集約の状態を読めないため、イベントに必要な値（attempt、revision、settings 由来のタイムアウト）を載せる。Policy は次の4つ: `EpisodeOrchestration`（Saga の起動・signal・却下時の interrupt）、`ReviewDeadline`、`JobDeadline`、`Notifications`。
 
 運用 API の操作者（`by`）は、当面クライアントが送る値を使う（Access の JWT のメールアドレスで上書きするのはサブプロジェクト2）。
+
+`RequestEpisode` は運用 API（HTTP）に公開しない。クライアントが settings を送れると、レビューのゲートを外せてしまうため。運用者の手動起動は Worker のルート `POST /api/episodes/start`（Access の背後）で受け付ける。受け取るのは `packId` と任意の `tradingDate`（パックのタイムゾーンの暦日）だけで、Worker がパックのレジストリから window（指定した取引日、省略時は直近のセッション終了から `lookbackHours` 遡る）と settings を導き、`trigger: "manual"` で in-process に `RequestEpisode` を送る。未知のパックは 404、取引日の誤り（対象外の曜日、まだ終了していないセッション）は 422、作成済み（`AlreadyRequested`）は 409 を返す。
 
 ### 6.3 不変条件（`Verify.aggregate` で検証）
 
