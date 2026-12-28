@@ -1870,7 +1870,7 @@ git commit -m "feat(domain): ステージ単位の外部システムと Notifier
 
 **Files:**
 - Create: `packages/core/domain/src/Episode/ProduceEpisode.saga.ts`, `EpisodeOrchestration.policy.ts`, `ReviewDeadline.policy.ts`, `JobDeadline.policy.ts`, `Notifications.policy.ts`
-- Modify: `packages/core/domain/src/VideoFactory.model.ts`
+- Modify: `packages/core/domain/src/VideoFactory.model.ts`, `packages/core/domain/test/Model.test.ts`, `packages/core/domain/test/Idempotency.story.test.ts`
 - Create: `packages/core/domain/test/fixtures.ts`, `packages/core/domain/test/steps.ts`
 - Test: `packages/core/domain/test/Pipeline.story.test.ts`
 
@@ -1897,13 +1897,15 @@ export const ep = Episode.ref(RUN);
 export const key = (attempt: number) => sagaKeyOf(RUN, attempt);
 export const WINDOW = { from: "2026-12-23T22:00:00.000Z", to: "2026-12-24T22:00:00.000Z" };
 
-export const settings = (overrides: {
-  readonly gate?: boolean;
-  readonly onTimeout?: "reject" | "approve";
-  readonly maxRevisions?: number;
-  readonly publishGate?: boolean;
-  readonly maxAttempts?: number;
-} = {}): EpisodeSettings => ({
+export const settings = (
+  overrides: {
+    readonly gate?: boolean;
+    readonly onTimeout?: "reject" | "approve";
+    readonly maxRevisions?: number;
+    readonly publishGate?: boolean;
+    readonly maxAttempts?: number;
+  } = {},
+): EpisodeSettings => ({
   review: {
     gate: overrides.gate ?? true,
     timeoutMinutes: 120,
@@ -2072,7 +2074,10 @@ it.effect("walking skeleton: 差し戻し1回のあと承認され、公開ま�
     ...collectAndSelect(),
     ...writeForReview(1, null),
     Story.when(new RequestRevision({ runId: RUN, revision: 1, comment: "数値を確認", by: "op" })),
-    Story.then(ep, new RevisionRequested({ attempt: 1, revision: 1, comment: "数値を確認", by: "op" })),
+    Story.then(
+      ep,
+      new RevisionRequested({ attempt: 1, revision: 1, comment: "数値を確認", by: "op" }),
+    ),
     ...writeForReview(2, "数値を確認"),
     Story.when(new ApproveScript({ runId: RUN, revision: 2, by: "op" })),
     Story.then(
@@ -2178,9 +2183,13 @@ export class ProduceEpisode extends Domain.Saga(
   { description: "収集から公開までを1ステップずつ進める。失敗したら Episode に記録する。" },
 ) {}
 
+/** run が受け取る値（キーと input）。toLayer は handler の引数に型を付けないので明示する。 */
+type ProduceEpisodeRun = typeof ProduceEpisode.workflow.payloadSchema.Type;
+
 const reasonOf = (cause: Cause.Cause<unknown>): string => {
   const failure = cause.reasons.find((reason) => reason._tag === "Fail");
-  const error = failure?._tag === "Fail" ? (failure.error as { readonly _tag?: string }) : undefined;
+  const error =
+    failure?._tag === "Fail" ? (failure.error as { readonly _tag?: string }) : undefined;
   return error?._tag === "StageFailure" ? (error as StageFailure).reason : "interrupted";
 };
 
@@ -2194,7 +2203,7 @@ export const ProduceEpisodeLive = ProduceEpisode.toLayer(
     const studio = yield* Studio;
     const channel = yield* Channel;
 
-    return Effect.fn(function* (input) {
+    return Effect.fn(function* (input: ProduceEpisodeRun) {
       const { runId, packId, window, settings, attempt } = input;
       const done = new Map(input.completed.map((record) => [record.stage, record.artifacts]));
       let current: Stage = STAGES.find((stage) => !done.has(stage)) ?? "publish";
@@ -2217,9 +2226,9 @@ export const ProduceEpisodeLive = ProduceEpisode.toLayer(
         episodes.send(new RecordStageCompleted({ runId, attempt, stage, artifacts }));
 
       /** 1ステージを実行する（完了済みなら飛ばす）。外部呼び出しと記録を1ステップで行う。 */
-      const runStage = (
+      const runStage = <R>(
         stage: Stage,
-        call: () => Effect.Effect<{ readonly artifacts: ArtifactMap }, StageFailure>,
+        call: () => Effect.Effect<{ readonly artifacts: ArtifactMap }, StageFailure, R>,
       ) =>
         Effect.gen(function* () {
           const prior = done.get(stage);
@@ -2230,9 +2239,9 @@ export const ProduceEpisodeLive = ProduceEpisode.toLayer(
             success: ArtifactMap,
             error: StageFailure,
             execute: Effect.gen(function* () {
-              const { artifacts } = yield* retryTransient(call());
-              yield* record(stage, artifacts);
-              return artifacts;
+              const result = yield* retryTransient(call());
+              yield* record(stage, result.artifacts);
+              return result.artifacts;
             }),
           });
           acc = { ...acc, ...artifacts };
@@ -2302,7 +2311,10 @@ export const ProduceEpisodeLive = ProduceEpisode.toLayer(
             break;
           }
           if (!result.transient || jobAttempt >= settings.render.maxAttempts) {
-            return yield* new StageFailure({ reason: `render: ${result.reason}`, transient: false });
+            return yield* new StageFailure({
+              reason: `render: ${result.reason}`,
+              transient: false,
+            });
           }
         }
       }
@@ -2328,7 +2340,9 @@ export const ProduceEpisodeLive = ProduceEpisode.toLayer(
       });
       yield* Activity.make({
         name: "record-published",
-        execute: episodes.send(new RecordPublished({ runId, attempt, videoIds: published.videoIds })),
+        execute: episodes.send(
+          new RecordPublished({ runId, attempt, videoIds: published.videoIds }),
+        ),
       });
     });
   }),
@@ -2344,7 +2358,12 @@ import * as Effect from "effect/Effect";
 import { PublishApproved } from "./ApprovePublish.command.ts";
 import { Episode } from "./Episode.aggregate.ts";
 import { sagaKeyOf } from "./Episode.id.ts";
-import { jobDeferred, ProduceEpisode, PublishApproval, reviewDeferred } from "./ProduceEpisode.saga.ts";
+import {
+  jobDeferred,
+  ProduceEpisode,
+  PublishApproval,
+  reviewDeferred,
+} from "./ProduceEpisode.saga.ts";
 import { RevisionRequested } from "./RequestRevision.command.ts";
 import { EpisodeRequested } from "./RequestEpisode.command.ts";
 import { EpisodeRetried } from "./RetryEpisode.command.ts";
@@ -2407,7 +2426,9 @@ export const EpisodeOrchestrationLive = EpisodeOrchestration.toLayer(
             .get(sagaKeyOf(runId, event.attempt))
             .signal(jobDeferred(event.job, event.jobAttempt), event.result);
         case "PublishApproved":
-          return yield* runs.get(sagaKeyOf(runId, event.attempt)).signal(PublishApproval, "approved");
+          return yield* runs
+            .get(sagaKeyOf(runId, event.attempt))
+            .signal(PublishApproval, "approved");
       }
     });
   }),
@@ -2433,9 +2454,12 @@ export const ReviewDeadlineLive = ReviewDeadline.toLayer(
   Effect.gen(function* () {
     const episodes = yield* Episode;
     return Effect.fn(function* ({ source, event }) {
-      yield* episodes.schedule(new ExpireReview({ runId: source.id, attempt: event.attempt, revision: event.revision }), {
-        after: Duration.minutes(event.timeoutMinutes),
-      });
+      yield* episodes.schedule(
+        new ExpireReview({ runId: source.id, attempt: event.attempt, revision: event.revision }),
+        {
+          after: Duration.minutes(event.timeoutMinutes),
+        },
+      );
     });
   }),
 );
@@ -2567,10 +2591,19 @@ import { makeStory } from "./fixtures.ts";
 it.effect("モデルの定義に問題がない（Story ランナーが構築できる）", () => makeStory().story());
 ```
 
+モデルに Policy と Saga が入ると、`Idempotency.story.test.ts` の「失敗したステージより後の fromStage は…」は `RetryEpisode` で attempt 2 の run を起動し、`Studio.narrate` の呼び出しが応答されないまま終わって失敗する。run を失敗で終わらせる手順を末尾に足す（`sagaKeyOf` と `ProduceEpisode`、`StageFailure` を import し、`const ttsDown = new StageFailure({ reason: "tts down", transient: false });` を定義する）:
+```ts
+      // 再試行で ProduceEpisode が voice から再開する。ここでは失敗させて run を終わらせる。
+      Story.call(Studio.narrate, { runId: RUN }),
+      Story.fail(Studio.narrate, ttsDown),
+      Story.then(episode, new EpisodeFailed({ attempt: 2, stage: "voice", reason: "tts down" })),
+      Story.saga(ProduceEpisode, sagaKeyOf(RUN, 2), { _tag: "Rejected", rejection: ttsDown }),
+```
+
 - [ ] **Step 7: テストが通ることを確認**
 
 Run: `pnpm --filter @vf/domain test`
-Expected: PASS（Pipeline 2件と Model 1件を含む）
+Expected: PASS（27件。Pipeline 2件、Model 1件、更新した Idempotency 7件を含む）
 
 **ここで失敗した場合の判断:**
 - 通知の配列だけが期待と食い違う場合は、Story が並行処理の順序を変えて複数回再生した結果、`notifier.sent` に溜まっている可能性がある。これは Saga のキーの前提とは無関係なので、配列の検証を `toContain` に緩めるか、検証を外して進める。
