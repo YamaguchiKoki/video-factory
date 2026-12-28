@@ -207,3 +207,19 @@ it.effect("EpisodeStatus はレビュー待ちの revision と候補を見せ、
     }),
   ),
 );
+
+it.effect("失敗した Episode を却下すると、EpisodeStatus は失敗のステージを消して却下を見せる", () =>
+  makeStory().story(
+    ...requestEpisode(settings({ gate: false })),
+    Story.call(Newsroom.collect, { runId: RUN }),
+    Story.die(Newsroom.collect, new Error("socket closed")),
+    Story.then(
+      ep,
+      new EpisodeFailed({ attempt: 1, stage: "collect", reason: "defect: socket closed" }),
+    ),
+    Story.saga(ProduceEpisode, key(1), { _tag: "Died" }),
+    Story.when(new RejectEpisode({ runId: RUN, reason: "見送り", by: "op" })),
+    Story.then(ep, new EpisodeRejected({ attempt: 1, reason: "見送り", by: "op" })),
+    Story.view(EpisodeStatus, ep, { status: "rejected", failedStage: null, reason: "見送り" }),
+  ),
+);

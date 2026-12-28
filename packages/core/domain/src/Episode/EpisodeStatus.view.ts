@@ -72,6 +72,7 @@ export class EpisodeStatus extends Domain.View(
         ...v,
         status: "rejected" as const,
         candidate: null,
+        failedStage: null,
         reason: e.reason,
       }),
       EpisodeFailed: (v, e) => ({
