@@ -2831,9 +2831,32 @@ it.effect("EpisodeStatus はレビュー待ちの revision と候補を見せ、
       new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) }),
     ),
     ...finishAfterScript(),
-    Story.view(EpisodeStatus, ep, { status: "published", videoIds: ["yt-long", "yt-short"] }),
+    Story.view(EpisodeStatus, ep, {
+      status: "published",
+      candidate: null,
+      completedStages: [
+        "collect",
+        "select",
+        "script",
+        "voice",
+        "resolveVisuals",
+        "render",
+        "package",
+        "publish",
+      ],
+      videoIds: ["yt-long", "yt-short"],
+    }),
   ),
 );
+```
+
+同じファイルの「ステージが defect で落ちたら…」の Story で、`Story.saga(ProduceEpisode, key(1), { _tag: "Died" })` の後に、失敗の表示を確かめる1手を追加:
+```ts
+    Story.view(EpisodeStatus, ep, {
+      status: "failed",
+      failedStage: "collect",
+      reason: "defect: socket closed",
+    }),
 ```
 
 - [ ] **Step 2: テストが失敗することを確認**
@@ -2860,8 +2883,12 @@ export const EpisodeStatusValue = Schema.Literals([
   "rejected",
   "failed",
 ]);
+export type EpisodeStatusValue = typeof EpisodeStatusValue.Type;
 
-/** 運用者が見る Episode の状況。 */
+/**
+ * 運用者が見る Episode の状況。ジョブの起動・終了（JobStarted / JobFinished）と
+ * 公開の開始（PublishStarted）は進捗の表示を変えないので扱わない。
+ */
 export class EpisodeStatus extends Domain.View(
   "EpisodeStatus",
   {
@@ -2905,11 +2932,22 @@ export class EpisodeStatus extends Domain.View(
       }),
       PublishApprovalRequested: (v) => ({ ...v, status: "awaiting-publish" as const }),
       PublishApproved: (v) => ({ ...v, status: "in-progress" as const }),
-      EpisodePublished: (v, e) => ({ ...v, status: "published" as const, videoIds: e.videoIds }),
-      EpisodeRejected: (v, e) => ({ ...v, status: "rejected" as const, reason: e.reason }),
+      EpisodePublished: (v, e) => ({
+        ...v,
+        status: "published" as const,
+        completedStages: [...v.completedStages, "publish" as const],
+        videoIds: e.videoIds,
+      }),
+      EpisodeRejected: (v, e) => ({
+        ...v,
+        status: "rejected" as const,
+        candidate: null,
+        reason: e.reason,
+      }),
       EpisodeFailed: (v, e) => ({
         ...v,
         status: "failed" as const,
+        candidate: null,
         failedStage: e.stage,
         reason: e.reason,
       }),
@@ -2917,6 +2955,8 @@ export class EpisodeStatus extends Domain.View(
         ...v,
         status: "in-progress" as const,
         attempt: e.attempt,
+        revision: e.revision,
+        candidate: null,
         completedStages: e.completed.map((record) => record.stage),
         failedStage: null,
         reason: null,
@@ -3046,10 +3086,10 @@ export default defineConfig({ test: { include: ["test/**/*.test.ts"] } });
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import { signJobToken, verifyJobToken, type JobClaims } from "../src/JobToken.ts";
 
 const SECRET = "test-secret-0123456789";
+const NOW = 1_900_000_000;
 const claims: JobClaims = {
   runId: "fx-daily:2026-12-24",
   attempt: 1,
@@ -3058,20 +3098,28 @@ const claims: JobClaims = {
   exp: 2_000_000_000,
 };
 
+/** 検証が InvalidJobToken で失敗し、その理由を返す（defect なら失敗する）。 */
+const rejectionOf = (secret: string, token: string, now = NOW) =>
+  verifyJobToken(secret, token, now).pipe(
+    Effect.flip,
+    Effect.map((error) => {
+      expect(error._tag).toBe("InvalidJobToken");
+      return error.reason;
+    }),
+  );
+
 describe("JobToken", () => {
   it.effect("署名したトークンは検証を通り、同じ claims を返す", () =>
     Effect.gen(function* () {
       const token = yield* signJobToken(SECRET, claims);
-      const verified = yield* verifyJobToken(SECRET, token, 1_900_000_000);
-      expect(verified).toEqual(claims);
+      expect(yield* verifyJobToken(SECRET, token, NOW)).toEqual(claims);
     }),
   );
 
   it.effect("別の秘密鍵では検証に失敗する", () =>
     Effect.gen(function* () {
       const token = yield* signJobToken(SECRET, claims);
-      const exit = yield* Effect.exit(verifyJobToken("other-secret", token, 1_900_000_000));
-      expect(Exit.isFailure(exit)).toBe(true);
+      expect(yield* rejectionOf("other-secret", token)).toBe("bad signature");
     }),
   );
 
@@ -3080,16 +3128,22 @@ describe("JobToken", () => {
       const token = yield* signJobToken(SECRET, claims);
       const [, signature] = token.split(".");
       const forged = `${btoa(JSON.stringify({ ...claims, jobAttempt: 3 }))}.${signature}`;
-      const exit = yield* Effect.exit(verifyJobToken(SECRET, forged, 1_900_000_000));
-      expect(Exit.isFailure(exit)).toBe(true);
+      expect(yield* rejectionOf(SECRET, forged)).toBe("bad signature");
     }),
   );
 
   it.effect("期限切れは検証に失敗する", () =>
     Effect.gen(function* () {
       const token = yield* signJobToken(SECRET, claims);
-      const exit = yield* Effect.exit(verifyJobToken(SECRET, token, 2_000_000_001));
-      expect(Exit.isFailure(exit)).toBe(true);
+      expect(yield* rejectionOf(SECRET, token, 2_000_000_001)).toBe("expired");
+    }),
+  );
+
+  it.effect("形式の壊れたトークンは defect ではなく InvalidJobToken で失敗する", () =>
+    Effect.gen(function* () {
+      expect(yield* rejectionOf(SECRET, "garbage")).toBe("malformed");
+      expect(yield* rejectionOf(SECRET, "a.b.c")).toBe("malformed");
+      expect(yield* rejectionOf(SECRET, "abc.!!!")).toBe("malformed");
     }),
   );
 });
@@ -3098,6 +3152,7 @@ describe("JobToken", () => {
 `packages/core/adapters/test/ArtifactStore.test.ts`:
 ```ts
 import { expect, it } from "@effect/vitest";
+import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
 import { ArtifactStore, memoryArtifactStore } from "../src/ArtifactStore.ts";
 
@@ -3107,7 +3162,11 @@ it.effect("書いたテキストを読み戻せ、無いキーは null", () =>
     yield* store.putText("runs/r/collect/items.json", '{"items":[]}', "application/json");
     expect(yield* store.getText("runs/r/collect/items.json")).toBe('{"items":[]}');
     expect(yield* store.getText("runs/r/missing.json")).toBeNull();
-  }).pipe(Effect.provide(memoryArtifactStore())),
+  }).pipe(
+    Effect.provide(memoryArtifactStore()),
+    // メモリ実装は RuntimeContext を使わないので、型の上だけで満たす。
+    Effect.provide(RuntimeContext.phantom),
+  ),
 );
 ```
 
@@ -3133,28 +3192,40 @@ export const JobClaims = Schema.Struct({
 });
 export type JobClaims = typeof JobClaims.Type;
 
-export class InvalidJobToken extends Schema.TaggedErrorClass<InvalidJobToken>()("InvalidJobToken", {
-  reason: Schema.String,
+export class InvalidJobToken extends Schema.TaggedError<InvalidJobToken>()("InvalidJobToken", {
+  reason: Schema.Literals(["malformed", "bad signature", "bad claims", "expired"]),
 }) {}
 
 const encoder = new TextEncoder();
 
 const toBase64Url = (bytes: Uint8Array): string =>
-  btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  btoa(String.fromCharCode(...bytes))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replaceAll("=", "");
 
-const fromBase64Url = (text: string): Uint8Array => {
-  const padded = text.replaceAll("-", "+").replaceAll("_", "/");
-  return Uint8Array.from(atob(padded + "=".repeat((4 - (padded.length % 4)) % 4)), (c) =>
-    c.charCodeAt(0),
-  );
-};
+/** base64url を復号する。base64url でない文字があれば InvalidJobToken（malformed）で失敗する。 */
+const fromBase64Url = (text: string) =>
+  Effect.try({
+    try: () => {
+      if (!/^[A-Za-z0-9_-]*$/.test(text)) throw new Error("not base64url");
+      const padded = text.replaceAll("-", "+").replaceAll("_", "/");
+      return Uint8Array.from(atob(padded + "=".repeat((4 - (padded.length % 4)) % 4)), (c) =>
+        c.charCodeAt(0),
+      );
+    },
+    catch: () => new InvalidJobToken({ reason: "malformed" }),
+  });
 
 const hmacKey = (secret: string) =>
   Effect.promise(() =>
-    crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [
-      "sign",
-      "verify",
-    ]),
+    crypto.subtle.importKey(
+      "raw",
+      encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign", "verify"],
+    ),
   );
 
 /** `base64url(claims).base64url(HMAC-SHA256)`。コンテナに渡すコールバック用のトークン。 */
@@ -3168,25 +3239,33 @@ export const signJobToken = (secret: string, claims: JobClaims) =>
     return `${body}.${toBase64Url(new Uint8Array(signature))}`;
   });
 
-/** 署名と期限を検証して claims を返す。`nowSeconds` はテストのために引数で受け取る。 */
+/**
+ * 署名と期限を検証して claims を返す。失敗はすべて InvalidJobToken（defect にはしない）。
+ * `nowSeconds` はテストのために引数で受け取る。
+ */
 export const verifyJobToken = (secret: string, token: string, nowSeconds: number) =>
   Effect.gen(function* () {
-    const [body, signature] = token.split(".");
-    if (!body || !signature) return yield* new InvalidJobToken({ reason: "malformed" });
+    const parts = token.split(".");
+    const [body, signature] = parts;
+    if (parts.length !== 2 || !body || !signature) {
+      return yield* new InvalidJobToken({ reason: "malformed" });
+    }
+    const signatureBytes = yield* fromBase64Url(signature);
     const key = yield* hmacKey(secret);
     const valid = yield* Effect.promise(() =>
-      crypto.subtle.verify("HMAC", key, fromBase64Url(signature), encoder.encode(body)),
+      crypto.subtle.verify("HMAC", key, signatureBytes, encoder.encode(body)),
     );
     if (!valid) return yield* new InvalidJobToken({ reason: "bad signature" });
-    const claims = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(JobClaims))(
-      new TextDecoder().decode(fromBase64Url(body)),
-    ).pipe(Effect.mapError(() => new InvalidJobToken({ reason: "bad claims" })));
+    const json = new TextDecoder().decode(yield* fromBase64Url(body));
+    const claims = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(JobClaims))(json).pipe(
+      Effect.mapError(() => new InvalidJobToken({ reason: "bad claims" })),
+    );
     if (claims.exp < nowSeconds) return yield* new InvalidJobToken({ reason: "expired" });
     return claims;
   });
 ```
 
-注: 改ざんテストでは、本文を `btoa`（URL セーフでない base64）で作るため、署名が一致せず失敗する。effect 4.2 で `Schema.TaggedErrorClass` / `Schema.decodeUnknownEffect` / `Schema.fromJsonString` の名前が違う場合は、`node_modules/effect/dist/Schema.d.ts` で同等のもの（TaggedError クラス、Effect を返すデコード、JSON 文字列のパース）を探して置き換える。
+注: 改ざんテストでは、本文を `btoa`（URL セーフでない base64）で作るため、署名が一致せず失敗する。effect 4.2 では TaggedError クラスは `Schema.TaggedError`（`Schema.TaggedErrorClass` は無い）。`atob` は不正な文字で例外を投げるので、復号は `Effect.try` で包み、壊れたトークンを defect ではなく `InvalidJobToken`（`malformed`）にする（Task 12 で 500 ではなく 401 を返すため）。テストは `Exit.isFailure` ではなく `Effect.flip` で失敗の理由まで確かめる（defect でも `isFailure` は true になるため）。
 
 `packages/core/adapters/src/ArtifactStore.ts`:
 ```ts
@@ -3195,7 +3274,11 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-/** 成果物の保存先（本番は R2）。アダプタ同士は R2 キーで成果物を受け渡す。 */
+/**
+ * 成果物の保存先（本番は R2）。アダプタ同士は R2 キーで成果物を受け渡す。
+ * R2 のクライアントは呼び出しごとに RuntimeContext を要求するので、ポートもそれを宣言する
+ * （ExternalSystem のハンドラと Policy の中では、ランタイムが提供する）。
+ */
 export class ArtifactStore extends Context.Service<
   ArtifactStore,
   {
@@ -3218,7 +3301,7 @@ export const memoryArtifactStore = () => {
 };
 ```
 
-注: テストでは `RuntimeContext` を提供しないため、テストが型エラーになる場合は、ポートのシグネチャから `RuntimeContext` を外す（R2 実装の側で、Layer 構築時に依存を解決する）。
+注: R2 のクライアント（`Cloudflare.R2.ReadWriteBucket` が返す `ReadWriteBucketClient`）の `get` / `put` は呼び出しごとに `RuntimeContext` を要求するため、ポートのシグネチャに `RuntimeContext` を残す（`Notifier` や alchemy の例の `LedgerStore` と同じ形）。ExternalSystem のハンドラ（Task 11 の stub）と Policy の中ではランタイムが提供する。ポートを直接呼ぶ単体テストでは、`RuntimeContext.phantom`（`alchemy/RuntimeContext`）で型の上だけ満たす。
 
 `packages/core/adapters/src/LogNotifier.ts`:
 ```ts
@@ -3238,7 +3321,7 @@ export const LogNotifier = Layer.succeed(Notifier, {
 - [ ] **Step 5: テストが通ることを確認**
 
 Run: `pnpm --filter @vf/adapters test`
-Expected: PASS（5件）
+Expected: PASS（JobToken 5件、ArtifactStore 1件）
 
 - [ ] **Step 6: コミット**
 
@@ -3530,7 +3613,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 
-export class Unauthorized extends Schema.TaggedErrorClass<Unauthorized>()("Unauthorized", {}) {}
+export class Unauthorized extends Schema.TaggedError<Unauthorized>()("Unauthorized", {}) {}
 
 export interface AccessVerifierOptions {
   /** `https://<team>.cloudflareaccess.com` */
