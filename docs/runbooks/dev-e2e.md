@@ -21,7 +21,7 @@ Newsroom（collect・select・台本）は本物（サブプロジェクト2）�
 
 ## 配備
 
-配備時に渡す値は3つ。どちらもファイルに書かず、シェルの環境変数で渡す。
+配備時に渡す値は3つ。いずれもファイルに書かず、シェルの環境変数で渡す。
 
 | 変数 | 中身 |
 |---|---|
@@ -39,6 +39,11 @@ JOB_TOKEN_SECRET=... ACCESS_ALLOWED_EMAIL=... ANTHROPIC_API_KEY=... pnpm run dep
 - 配備した dev では、weekday の cron が毎日 Claude の Opus（effort high、FX Wave の PDF 付き）を呼ぶ。費用が出るので、使わない期間は止める。
   止めるには、`apps/pipeline/src/PipelineWorker.ts` の `Cloudflare.Workers.cron(...)` を外して配備し直すか、`pnpm exec alchemy destroy --stage dev` で stage ごと消す。
   Anthropic の Console で、キーに使用量の上限を付けておくとよい。
+- 台本の1回の write（Activity `script#n`）は、構成1回 + 本文を最大 `maxLintRetries + 1` 回（fx-daily は3回）、いずれも Opus を呼ぶ。
+  各呼び出しは構造化出力の検証に失敗すると送り直す（既定で計2回まで試す）。さらに一時的な失敗なら Saga の `retryTransient` が write 全体を
+  あと2回までやり直す。最悪では (1 + 3) × 2 × 3 = 24 回の Opus 呼び出しになり、費用と時間がかさむ。差し戻すたびに同じだけかかる。
+  E2E では1回の write にかかった時間と費用（Console の使用量）を測り、DO のアラームで進む Saga の Activity の中で収まるか確かめて、
+  下の結果の表に書く。
 - Access の設定を変えた直後の数十秒は、古い設定と新しい設定が混ざった応答が返る。確認は少し待ってから行う。
 
 ## Access の構成
@@ -176,3 +181,4 @@ cloudflared access login https://<host>
 | smoke テスト | 2026-12-29: investingLive 50、ZeroHedge 25、FX Wave 3 |
 | 1〜2. 開始・台本 | 未実施 |
 | 台本の確認（R2） | 未実施 |
+| write の所要時間・費用 | 未実施 |

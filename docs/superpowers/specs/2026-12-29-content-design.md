@@ -23,7 +23,8 @@
 `playwright-core` を加えていた（ブラウザ経由のアクセスを前提にしたと見られる）。制限を回避する取得はしない。
 値動きのデータの提供元は、料金と利用条件を調べてから決める（遅くともチャートを作るサブプロジェクト4まで）。
 
-本サブプロジェクトでは `SignalProvider` のポートとシグナルの型だけを置き、fx-daily の `signals` は空にする。
+本サブプロジェクトではシグナルのポートを置かない。`GenrePack` に `signals`（ソースの設定の配列）の欄だけを置き、fx-daily では空にする
+（シグナルを取る plugin の形は、提供元を決めるときに決める）。
 スコアリングは `signalWeight` を持つが、シグナルが無ければ寄与は0になる。ScriptLint の「数値がシグナル値と大きく
 乖離しない」検査も、シグナルが無い間は行わない。
 
@@ -46,20 +47,20 @@ EUR・JPY などは取れない。fx-daily の台本の文脈は、当面この3
 |---|---|---|
 | `packages/plugins/source-rss` | RSS 2.0 の取得・パース・正規化 | `core/domain`、`effect` |
 | `packages/plugins/source-html-pdf-index` | 一覧ページから PDF の参照を取る | `core/domain`、`effect` |
-| `packages/core/domain` | `NewsItem`・`Topic`・台本などのスキーマ、純粋ロジック（重複除去、スコアリング、選定、ScriptLint、台本スキーマの生成）、部品ポート（`NewsSource`、`SignalProvider`、`Writer`） | （変更なし） |
-| `packages/core/adapters` | `ClaudeWriter`（Writer の実装）、`ContentNewsroom`（Newsroom の実装。部品ポートを組み合わせる） | `@anthropic-ai/sdk` を追加 |
-| `packages/genres/fx-daily` | `sources`、`visuals`、`scoring`、`persona`、`glossary` を追加 | plugins |
+| `packages/core/domain` | `NewsItem`・`Topic`・台本などのスキーマ、純粋ロジック（重複除去、スコアリング、選定、ScriptLint、台本スキーマの生成）、部品ポート（`HttpFetch`、`SourcePlugin` とその一覧の `SourcePlugins`、`Writer`）、`PackRegistry` | （変更なし） |
+| `packages/core/adapters` | `FetchHttp`（HttpFetch の実装）、`ClaudeWriter`（Writer の実装）、`ContentNewsroom`（Newsroom の実装。部品ポートを組み合わせる） | `@anthropic-ai/sdk` を追加 |
+| `packages/genres/fx-daily` | `sources`、`visuals`、`scoring`、`persona`（`glossary` を含む）、`script` を追加 | `core/domain` だけ（ソースは `kind` の文字列で指し、plugin の実装は `apps/pipeline` が `SourcePlugins` として与える） |
 | `apps/pipeline` | `ContentNewsroom` と部品の Layer を配線し、`StubNewsroom` を外す | |
 
-`GenrePack` には、全体 spec §4.1 のうち `sources`、`signals`、`visuals`、`fallbackVisual`、`scoring`、`persona` を足す。
-ソースはプラグインのファクトリが返す値（`{ kind, name, role, ...設定 }`）で、マニフェストはデータとして検証できる形にする。
+`GenrePack` には、全体 spec §4.1 のうち `sources`、`signals`、`visuals`、`fallbackVisual`、`scoring`、`persona` と、台本の規則 `script` を足す。
+ソースはデータ（`{ kind, name, role, options }`）で、マニフェストはデータとして検証できる形にする。`kind` に合う `SourcePlugin` を `SourcePlugins` から引いて実行する。
 
 ## 3. 型（`core/domain`）
 
 ```ts
 NewsItem   { id, source, url, publishedAt, title, summary, language: "en" | "ja" }
 SourceStatus { source, ok: boolean, count, error?: string }
-ContextRef { source, label, url, fetchedAt }      // FX Wave の PDF（通貨ごと）
+ContextRef { source, subject, label, url }       // FX Wave の PDF（通貨ごと。subject は通貨）
 Topic      { id, title, subjects: string[], itemIds: string[], timeRange: { from, to },
              angle, score: { news, signal, recency, total } }
 ```
@@ -79,11 +80,14 @@ Topic      { id, title, subjects: string[], itemIds: string[], timeRange: { from
 
 ### 4.1 Collect（LLM なし）
 
-1. パックの `role: "news"` のソースを並行で取得し、対象期間（`window`）内の記事を `NewsItem` にする。
+1. パックの `role: "news"` のソースを並行で取得し、対象期間（`window`、`from <= t < to` の半開区間）内の記事を `NewsItem` にする。
 2. 重複を除く: 同じ id、または見出しの類似度（正規化したトークンの Jaccard 係数）が閾値以上のものは、先に公開された1件を残す。
 3. `role: "context"` のソースは最新号の参照（`ContextRef`）を記録する。本文は取らない（Script で PDF を取得して渡す）。
 4. ソースごとの取得状況を `SourceStatus` に記録する。失敗・0件のソースがあっても続ける。
-   news ソースが全部失敗したときだけ `StageFailure { transient: false }` にする（全部 0件でも失敗にする。Select の候補が無いため）。
+   news ソースが1つも成功しないか、対象期間内の記事が（重複除去の後で）0件なら `StageFailure` にする（Select の候補が無いため）。
+   news ソースがすべて一時的な失敗（5xx・タイムアウト・429 など）なら `transient: true` にして Saga のリトライに任せる。
+   それ以外（恒久的な失敗が1つでもある、plugin が無い、成功したが期間内の記事が無い）は、やり直しても変わらないので `transient: false`。
+   context ソースの失敗は status に記録するだけで、ステージは失敗させない。
 5. 成果物: `collect.items`（`items` と `statuses`）、`collect.context`。
 
 HTTP の取得には `User-Agent: video-factory/<version>` を付ける（個人を特定できる情報は入れない）。5xx・タイムアウト・429 はソース内で
@@ -96,23 +100,29 @@ HTTP の取得には `User-Agent: video-factory/<version>` を付ける（個人
    返った itemIds が入力に無い、subjects が対象外、などはスキーマと後段の検査で落とす。
 2. **スコアリング（決定的）**: `total = newsWeight × newsImportance + signalWeight × signal + recencyWeight × recency`。
    `recency` は候補の最新記事の時刻を対象期間の中で 0〜1 に写した値。`signal` は当面0。
-3. **選定（決定的）**: `total` の降順に、同じ subject を共有する候補が `diversity.maxPerSubject` を超えないように `topicCount` 件選ぶ。
-   候補が `topicCount` に満たなければ `StageFailure { transient: false }`。
+3. **選定（決定的）**: `total` の降順に、同じ subject を共有する候補が `scoring.maxPerSubject` を超えないように `topicCount` 件選ぶ。
+   それで `topicCount` に満たなければ、外した候補から `total` の降順に補う（多様性は好みであって、選べない理由にしない。
+   fx-daily は `topicCount` 3、`maxPerSubject` 2 なので、USD の話題ばかりの日でも3件選べる）。選んだトピックは `total` の降順に並べる。
+   候補そのものが `topicCount` に満たなければ `StageFailure { transient: false }`。
 4. 成果物: `select.topics`（選んだ `Topic[]` と、選ばなかった候補とそのスコア）。
 
 ### 4.3 Script
 
-1. **構成（`claude-opus-5-6`）**: トピックごとの要点と、各ブロック（挨拶・外観・各トピックの前提/詳細/深掘り・クロージング）の scene を決める。
+1. **構成（`claude-opus-5-6`）**: トピックごとの要点と、各ブロック（挨拶・概観・各トピックの前提/詳細/深掘り・クロージング）の scene を決める。
 2. **本文（`claude-opus-5-6`）**: 構成に沿って発話（1発話 ≒ 1文）と cue を書く。ショート台本（hook → 1トピック → CTA）も同じ呼び出しの流れで作る。
 3. 入力: persona（name、tone、phasePrompts）、glossary、トピックと参照記事、関連する FX Wave の PDF（トピックの subjects に
-   含まれる通貨のもの。base64 の `document` ブロックで渡す）、差し戻しのコメント（`feedback`）。
-4. **ScriptLint（決定的）**。違反があれば違反の一覧を添えて本文を再生成する（`lint.maxRetries`、既定2）。上限に達したら
-   違反を警告として `lint.json` に残し、レビューへ回す。
-   - 構成: セクションの並びと数、各トピックが3ブロック（premise → detail → deepDive）、ショートの構成
-   - 1発話の文字数が `lint.maxUtteranceChars`（既定80）以下、発話の id が台本内で一意
-   - cue の `at` と price-chart の `range` が対象期間内、`itemId` が参照記事に含まれる
+   含まれる通貨のもの、最大3件。base64 の `document` ブロックで渡す）、差し戻しのコメント（`feedback`）。
+   差し戻しの書き直し（`feedback` があり revision が2以上）では、前の revision の台本（`script.r{n-1}` と `script.short-r{n-1}`）も
+   「前回の台本」として本文に添える。Saga は承認前の台本を `inputs` に入れないので、同じ run の成果物のキー（名前から決まる）から読む。
+   読めなければ警告を残して、前の台本なしで書く。
+4. **ScriptLint（決定的）**。違反があれば、違反の一覧と違反した台本を「前回の台本」として添えて本文を再生成する
+   （パックの `script.maxLintRetries` 回まで。fx-daily は2）。上限に達したら違反を警告として `script.lint-r{n}` に残し、レビューへ回す。
+   - 構成: セクションの並びと数、各ブロックの `phase` がブロックの名前と同じ、各トピックが3ブロック（premise → detail → deepDive）、ショートの構成
+   - 1発話の文字数が `script.maxUtteranceChars`（fx-daily は80）以下、発話の id が台本内で一意
+   - cue の `at` と price-chart の `range.from` が対象期間内（`from <= t < to`。収集と同じ半開区間）、`range.to` は対象期間の終了ちょうどまで許し、
+     `range.from < range.to`。`itemId` が参照記事に含まれる
    - scene の `pair` がトピックの subjects に含まれる
-   - ソースの見出し・要約と、20文字以上の逐語一致が無い
+   - ソースの見出し・要約と、`script.minVerbatimChars`（fx-daily は20）文字以上の逐語一致が無い
 5. 成果物: `script.r{n}`（本編）、`script.short-r{n}`（ショート）、`script.lint-r{n}`（lint 結果）。`n` は revision で、
    差し戻しの前後を比べられるよう上書きしない（R2 キーは `runs/{runId}/script/r{n}.json` など）。Episode の `candidate` にはその revision の3つを載せる。
 
@@ -136,10 +146,10 @@ HTTP の取得には `User-Agent: video-factory/<version>` を付ける（個人
 
 | 対象 | 方法 |
 |---|---|
-| RSS・FX Wave のパース | 2026-12-29 に記録したフィクスチャ（`test/fixtures/`） |
+| RSS・FX Wave のパース | 実際のフィード・一覧ページの構造をまねた架空のフィクスチャ（RSS は `source-rss/test/fixtures/`、FX Wave の一覧はテスト内の HTML 文字列。リポジトリは公開なので第三者の記事本文を置かない） |
 | 重複除去・スコアリング・選定・ScriptLint・台本スキーマ生成 | 単体テスト。ScriptLint は違反ごとのケースを持つ |
 | Writer の共通ヘルパー | SDK を差し替えた偽のクライアントで、各 `stop_reason`・検証失敗・文字列包み・例外の分類を確かめる |
-| ContentNewsroom | 部品ポートを Layer で差し替え、成果物の書き出しと全ソース失敗・候補不足を確かめる |
+| ContentNewsroom | 部品ポートを Layer で差し替え、成果物の書き出しと全ソース失敗（一時的・恒久的）・候補不足・前回の台本の受け渡しを確かめる |
 | Saga | 既存の Story はそのまま通る（Newsroom の契約は変えない） |
 | 実環境 | dev で1回: 本物の記事と Claude で台本ができ、`awaiting-review` になるまで（`ANTHROPIC_API_KEY` が要る） |
 
@@ -151,3 +161,4 @@ HTTP の取得には `User-Agent: video-factory/<version>` を付ける（個人
 - レビュー UI を作らない（全体 spec §5.4）。
 - 台本の成果物名に revision を含める（§4.3 の 5）。
 - 休場日カレンダーは扱わない。
+- 選定の多様性（`maxPerSubject`）は上限ではなく好みとして扱い、足りなければ外した候補から補う（§4.2 の 3）。
