@@ -4,15 +4,15 @@ import {
   ApprovePublish,
   NotAwaitingPublish,
   PublishApproved,
-} from "../src/Episode/ApprovePublish.command.ts";
-import { EpisodeStatus } from "../src/Episode/EpisodeStatus.view.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { RejectEpisode } from "../src/Episode/RejectEpisode.command.ts";
-import { EpisodeRejected } from "../src/Episode/SharedEvents.ts";
-import { PublishApprovalRequested } from "../src/Episode/SubmitForPublish.command.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+} from "../src/Episode/commands/ApprovePublish.command.ts";
+import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
+import { RejectEpisode } from "../src/Episode/commands/RejectEpisode.command.ts";
+import { EpisodeRejected } from "../src/Episode/events/SharedEvents.ts";
+import { PublishApprovalRequested } from "../src/Episode/commands/SubmitForPublish.command.ts";
+import { Newsroom } from "../src/External/Newsroom.external.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
 import { collectAndSelect, publish, renderSucceeds, requestEpisode } from "./steps.ts";
 

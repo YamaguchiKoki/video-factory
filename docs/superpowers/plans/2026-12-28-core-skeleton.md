@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-28-video-factory-design.md`（§6 がこの計画の対象）
 
+> **実装後のレイアウト変更:** 実装完了後、domain パッケージを「サブドメイン/種類別フォルダ」構成（`Episode/{aggregate,commands,events,rejections,policies,sagas,views,values}/`、`Production/` → `External/`、Api は `api/`）に移した。本文のファイルパスは新構成に更新済みだが、コードブロック内の同階層相対 import（`./X.ts`）は旧構成のまま残っている。正しい import は実コードを参照すること。
+
 ---
 
 ## 前提と注意
@@ -354,7 +356,7 @@ git commit -m "chore: pnpm workspace と lint/format/tsconfig の基盤を追加
 
 **Files:**
 - Create: `packages/core/domain/package.json`, `packages/core/domain/tsconfig.json`, `packages/core/domain/vitest.config.ts`
-- Create: `packages/core/domain/src/Episode/Episode.id.ts`, `Stage.ts`, `Values.ts`, `EpisodeSettings.ts`
+- Create: `packages/core/domain/src/Episode/aggregate/Episode.id.ts`, `Stage.ts`, `Values.ts`, `EpisodeSettings.ts`
 - Test: `packages/core/domain/test/Stage.test.ts`
 
 - [ ] **Step 1: パッケージ設定を作成**
@@ -403,8 +405,8 @@ export default defineConfig({
 `packages/core/domain/test/Stage.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
-import { nextStage, STAGES, stagesBefore } from "../src/Episode/Stage.ts";
-import { runIdOf, sagaKeyOf, PackId } from "../src/Episode/Episode.id.ts";
+import { nextStage, STAGES, stagesBefore } from "../src/Episode/values/Stage.ts";
+import { runIdOf, sagaKeyOf, PackId } from "../src/Episode/aggregate/Episode.id.ts";
 
 describe("Stage", () => {
   it("全ステージをパイプラインの順に並べる", () => {
@@ -443,11 +445,11 @@ describe("Episode ids", () => {
 - [ ] **Step 3: テストが失敗することを確認**
 
 Run: `pnpm install && pnpm --filter @vf/domain test`
-Expected: FAIL（`../src/Episode/Stage.ts` が見つからない）
+Expected: FAIL（`../src/Episode/values/Stage.ts` が見つからない）
 
 - [ ] **Step 4: 実装**
 
-`packages/core/domain/src/Episode/Episode.id.ts`:
+`packages/core/domain/src/Episode/aggregate/Episode.id.ts`:
 ```ts
 import * as Schema from "effect/Schema";
 
@@ -470,7 +472,7 @@ export const sagaKeyOf = (runId: RunId, attempt: number): SagaKey =>
   SagaKey.make(`${runId}#${attempt}`);
 ```
 
-`packages/core/domain/src/Episode/Stage.ts`:
+`packages/core/domain/src/Episode/values/Stage.ts`:
 ```ts
 import * as Schema from "effect/Schema";
 
@@ -497,7 +499,7 @@ export const stagesBefore = (stage: Stage): ReadonlyArray<Stage> =>
 export const nextStage = (stage: Stage): Stage | null => STAGES[STAGES.indexOf(stage) + 1] ?? null;
 ```
 
-`packages/core/domain/src/Episode/Values.ts`:
+`packages/core/domain/src/Episode/values/Values.ts`:
 ```ts
 import * as Schema from "effect/Schema";
 import { Stage } from "./Stage.ts";
@@ -534,7 +536,7 @@ export const JobResult = Schema.Union([
 export type JobResult = typeof JobResult.Type;
 ```
 
-`packages/core/domain/src/Episode/EpisodeSettings.ts`:
+`packages/core/domain/src/Episode/values/EpisodeSettings.ts`:
 ```ts
 import * as Schema from "effect/Schema";
 
@@ -628,7 +630,7 @@ describe("localDateOf", () => {
 `packages/core/domain/test/planEpisodeStart.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
-import { PackId } from "../src/Episode/Episode.id.ts";
+import { PackId } from "../src/Episode/aggregate/Episode.id.ts";
 import { planEpisodeStart, type StartRule } from "../src/Schedule/planEpisodeStart.ts";
 
 const rule: StartRule = {
@@ -980,15 +982,15 @@ git commit -m "feat(domain): ジャンルパックのスキーマ（コア項目
 ### Task 5: Episode の状態・イベント・コマンド・集約
 
 **Files:**
-- Create: `packages/core/domain/src/Episode/EpisodeState.ts`, `SharedEvents.ts`, `NotAwaitingReview.rejection.ts`, `StaleRevision.rejection.ts`
+- Create: `packages/core/domain/src/Episode/aggregate/EpisodeState.ts`, `SharedEvents.ts`, `NotAwaitingReview.rejection.ts`, `StaleRevision.rejection.ts`
 - Create: コマンドファイル 16 個（下記）
-- Create: `packages/core/domain/src/Episode/Episode.aggregate.ts`
+- Create: `packages/core/domain/src/Episode/aggregate/Episode.aggregate.ts`
 
 集約は Story で検証する（Task 7 以降）。ここではコンパイルが通るところまで作り、Task 6 のモデル定義テストで検証する。
 
 - [ ] **Step 1: 状態と共有の型を作成**
 
-`packages/core/domain/src/Episode/EpisodeState.ts`:
+`packages/core/domain/src/Episode/aggregate/EpisodeState.ts`:
 ```ts
 import * as Schema from "effect/Schema";
 import { PackId } from "./Episode.id.ts";
@@ -1055,7 +1057,7 @@ export const progressOf = (state: Active | Failed) => ({
 });
 ```
 
-`packages/core/domain/src/Episode/SharedEvents.ts`:
+`packages/core/domain/src/Episode/events/SharedEvents.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1084,7 +1086,7 @@ export class JobFinished extends Domain.Event("JobFinished", {
 }) {}
 ```
 
-`packages/core/domain/src/Episode/NotAwaitingReview.rejection.ts`:
+`packages/core/domain/src/Episode/rejections/NotAwaitingReview.rejection.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 
@@ -1092,7 +1094,7 @@ import * as Domain from "@alchemy.run/domain";
 export class NotAwaitingReview extends Domain.Rejection("NotAwaitingReview") {}
 ```
 
-`packages/core/domain/src/Episode/StaleRevision.rejection.ts`:
+`packages/core/domain/src/Episode/rejections/StaleRevision.rejection.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1103,7 +1105,7 @@ export class StaleRevision extends Domain.Rejection("StaleRevision", { current: 
 
 - [ ] **Step 2: コマンドを作成（1ファイル = コマンド + そのイベント + そのコマンドだけの拒否）**
 
-`packages/core/domain/src/Episode/RequestEpisode.command.ts`:
+`packages/core/domain/src/Episode/commands/RequestEpisode.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import { PackId, RunId } from "./Episode.id.ts";
@@ -1130,7 +1132,7 @@ export class RequestEpisode extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/RecordStageCompleted.command.ts`:
+`packages/core/domain/src/Episode/commands/RecordStageCompleted.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1154,7 +1156,7 @@ export class RecordStageCompleted extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/SubmitForReview.command.ts`:
+`packages/core/domain/src/Episode/commands/SubmitForReview.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1178,7 +1180,7 @@ export class SubmitForReview extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/ApproveScript.command.ts`:
+`packages/core/domain/src/Episode/commands/ApproveScript.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1198,7 +1200,7 @@ export class ApproveScript extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/RequestRevision.command.ts`:
+`packages/core/domain/src/Episode/commands/RequestRevision.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1228,7 +1230,7 @@ export class RequestRevision extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/RejectEpisode.command.ts`:
+`packages/core/domain/src/Episode/commands/RejectEpisode.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1251,7 +1253,7 @@ export class RejectEpisode extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/ExpireReview.command.ts`:
+`packages/core/domain/src/Episode/commands/ExpireReview.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1271,7 +1273,7 @@ export class ExpireReview extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/StartJob.command.ts`:
+`packages/core/domain/src/Episode/commands/StartJob.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1294,7 +1296,7 @@ export class StartJob extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/RecordJobResult.command.ts`:
+`packages/core/domain/src/Episode/commands/RecordJobResult.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1318,7 +1320,7 @@ export class RecordJobResult extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/ExpireJob.command.ts`:
+`packages/core/domain/src/Episode/commands/ExpireJob.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1335,7 +1337,7 @@ export class ExpireJob extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/SubmitForPublish.command.ts`:
+`packages/core/domain/src/Episode/commands/SubmitForPublish.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1352,7 +1354,7 @@ export class SubmitForPublish extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/ApprovePublish.command.ts`:
+`packages/core/domain/src/Episode/commands/ApprovePublish.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1376,7 +1378,7 @@ export class ApprovePublish extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/BeginPublish.command.ts`:
+`packages/core/domain/src/Episode/commands/BeginPublish.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1397,7 +1399,7 @@ export class BeginPublish extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/RecordPublished.command.ts`:
+`packages/core/domain/src/Episode/commands/RecordPublished.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1418,7 +1420,7 @@ export class RecordPublished extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/MarkFailed.command.ts`:
+`packages/core/domain/src/Episode/commands/MarkFailed.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1441,7 +1443,7 @@ export class MarkFailed extends Domain.Command(
 ) {}
 ```
 
-`packages/core/domain/src/Episode/RetryEpisode.command.ts`:
+`packages/core/domain/src/Episode/commands/RetryEpisode.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1476,7 +1478,7 @@ export class RetryEpisode extends Domain.Command(
 
 - [ ] **Step 3: 集約を作成**
 
-`packages/core/domain/src/Episode/Episode.aggregate.ts`:
+`packages/core/domain/src/Episode/aggregate/Episode.aggregate.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import { ApproveScript } from "./ApproveScript.command.ts";
@@ -1817,7 +1819,7 @@ git commit -m "feat(domain): Episode 集約とコマンド・イベントを追�
 ### Task 6: ポート（外部システム・通知）とモデル定義
 
 **Files:**
-- Create: `packages/core/domain/src/Production/StageFailure.rejection.ts`, `Newsroom.external.ts`, `Studio.external.ts`, `Channel.external.ts`, `Notifier.ts`
+- Create: `packages/core/domain/src/External/StageFailure.rejection.ts`, `Newsroom.external.ts`, `Studio.external.ts`, `Channel.external.ts`, `Notifier.ts`
 - Create: `packages/core/domain/src/VideoFactory.model.ts`（Saga と Policy は Task 7 で追加する）
 - Test: `packages/core/domain/test/Model.test.ts`
 
@@ -1829,7 +1831,7 @@ import * as Domain from "@alchemy.run/domain";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { memoryNotifier } from "../src/Production/Notifier.ts";
+import { memoryNotifier } from "../src/External/Notifier.ts";
 import { VideoFactory, VideoFactoryHandlers } from "../src/VideoFactory.model.ts";
 
 it.effect("モデルの定義に問題がない", () =>
@@ -1842,11 +1844,11 @@ it.effect("モデルの定義に問題がない", () =>
 - [ ] **Step 2: テストが失敗することを確認**
 
 Run: `pnpm --filter @vf/domain test`
-Expected: FAIL（`../src/Production/Notifier.ts` が見つからない）
+Expected: FAIL（`../src/External/Notifier.ts` が見つからない）
 
 - [ ] **Step 3: 実装**
 
-`packages/core/domain/src/Production/StageFailure.rejection.ts`:
+`packages/core/domain/src/External/StageFailure.rejection.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1858,7 +1860,7 @@ export class StageFailure extends Domain.Rejection("StageFailure", {
 }) {}
 ```
 
-`packages/core/domain/src/Production/Newsroom.external.ts`:
+`packages/core/domain/src/External/Newsroom.external.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1884,7 +1886,7 @@ export class Newsroom extends Domain.ExternalSystem(
 ) {}
 ```
 
-`packages/core/domain/src/Production/Studio.external.ts`:
+`packages/core/domain/src/External/Studio.external.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1908,7 +1910,7 @@ export class Studio extends Domain.ExternalSystem(
 ) {}
 ```
 
-`packages/core/domain/src/Production/Channel.external.ts`:
+`packages/core/domain/src/External/Channel.external.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -1930,7 +1932,7 @@ export class Channel extends Domain.ExternalSystem(
 ) {}
 ```
 
-`packages/core/domain/src/Production/Notifier.ts`:
+`packages/core/domain/src/External/Notifier.ts`:
 ```ts
 import type { RuntimeContext } from "alchemy";
 import * as Context from "effect/Context";
@@ -1992,7 +1994,7 @@ git commit -m "feat(domain): ステージ単位の外部システムと Notifier
 ### Task 7: Walking skeleton — Saga と Policy（差し戻し1回を含む一連の流れ）
 
 **Files:**
-- Create: `packages/core/domain/src/Episode/ProduceEpisode.saga.ts`, `EpisodeOrchestration.policy.ts`, `ReviewDeadline.policy.ts`, `JobDeadline.policy.ts`, `Notifications.policy.ts`
+- Create: `packages/core/domain/src/Episode/sagas/ProduceEpisode.saga.ts`, `EpisodeOrchestration.policy.ts`, `ReviewDeadline.policy.ts`, `JobDeadline.policy.ts`, `Notifications.policy.ts`
 - Modify: `packages/core/domain/src/VideoFactory.model.ts`, `packages/core/domain/test/Model.test.ts`, `packages/core/domain/test/Idempotency.story.test.ts`
 - Create: `packages/core/domain/test/fixtures.ts`, `packages/core/domain/test/steps.ts`
 - Test: `packages/core/domain/test/Pipeline.story.test.ts`
@@ -2007,13 +2009,13 @@ git commit -m "feat(domain): ステージ単位の外部システムと Notifier
 ```ts
 import { Story } from "@alchemy.run/domain/Story";
 import * as Layer from "effect/Layer";
-import { Episode } from "../src/Episode/Episode.aggregate.ts";
-import { PackId, RunId, sagaKeyOf } from "../src/Episode/Episode.id.ts";
-import type { EpisodeSettings } from "../src/Episode/EpisodeSettings.ts";
-import { Channel } from "../src/Production/Channel.external.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { memoryNotifier } from "../src/Production/Notifier.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+import { Episode } from "../src/Episode/aggregate/Episode.aggregate.ts";
+import { PackId, RunId, sagaKeyOf } from "../src/Episode/aggregate/Episode.id.ts";
+import type { EpisodeSettings } from "../src/Episode/values/EpisodeSettings.ts";
+import { Channel } from "../src/External/Channel.external.ts";
+import { Newsroom } from "../src/External/Newsroom.external.ts";
+import { memoryNotifier } from "../src/External/Notifier.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { VideoFactory, VideoFactoryHandlers } from "../src/VideoFactory.model.ts";
 
 export const RUN = RunId.make("fx-daily:2026-12-24");
@@ -2067,19 +2069,19 @@ export const makeStory = () => {
 `packages/core/domain/test/steps.ts`:
 ```ts
 import { Story } from "@alchemy.run/domain/Story";
-import { PublishStarted } from "../src/Episode/BeginPublish.command.ts";
-import { EpisodePublished } from "../src/Episode/RecordPublished.command.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
-import { RequestEpisode, EpisodeRequested } from "../src/Episode/RequestEpisode.command.ts";
-import { JobFinished } from "../src/Episode/SharedEvents.ts";
-import { JobStarted } from "../src/Episode/StartJob.command.ts";
-import { ScriptSubmittedForReview } from "../src/Episode/SubmitForReview.command.ts";
-import type { EpisodeSettings } from "../src/Episode/EpisodeSettings.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { Channel } from "../src/Production/Channel.external.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+import { PublishStarted } from "../src/Episode/commands/BeginPublish.command.ts";
+import { EpisodePublished } from "../src/Episode/commands/RecordPublished.command.ts";
+import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
+import { RecordJobResult } from "../src/Episode/commands/RecordJobResult.command.ts";
+import { RequestEpisode, EpisodeRequested } from "../src/Episode/commands/RequestEpisode.command.ts";
+import { JobFinished } from "../src/Episode/events/SharedEvents.ts";
+import { JobStarted } from "../src/Episode/commands/StartJob.command.ts";
+import { ScriptSubmittedForReview } from "../src/Episode/commands/SubmitForReview.command.ts";
+import type { EpisodeSettings } from "../src/Episode/values/EpisodeSettings.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { Channel } from "../src/External/Channel.external.ts";
+import { Newsroom } from "../src/External/Newsroom.external.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { ART, ep, key, PACK, RUN, WINDOW } from "./fixtures.ts";
 
 /** Episode を開始し、EpisodeRequested を確認する。 */
@@ -2186,17 +2188,17 @@ export const publish = (attempt: number) => [
 import { Story } from "@alchemy.run/domain/Story";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { RejectEpisode } from "../src/Episode/RejectEpisode.command.ts";
-import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { RequestRevision, RevisionRequested } from "../src/Episode/RequestRevision.command.ts";
-import { EpisodeRejected, ScriptApproved } from "../src/Episode/SharedEvents.ts";
-import { JobStarted } from "../src/Episode/StartJob.command.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+import { ApproveScript } from "../src/Episode/commands/ApproveScript.command.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { RejectEpisode } from "../src/Episode/commands/RejectEpisode.command.ts";
+import { EpisodeFailed } from "../src/Episode/commands/MarkFailed.command.ts";
+import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
+import { RequestRevision, RevisionRequested } from "../src/Episode/commands/RequestRevision.command.ts";
+import { EpisodeRejected, ScriptApproved } from "../src/Episode/events/SharedEvents.ts";
+import { JobStarted } from "../src/Episode/commands/StartJob.command.ts";
+import { Newsroom } from "../src/External/Newsroom.external.ts";
+import { StageFailure } from "../src/External/StageFailure.rejection.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
 
 const throughResolveVisuals = () => [
@@ -2355,11 +2357,11 @@ it.effect("ステージが defect で落ちたら、その内容を失敗の理�
 - [ ] **Step 3: テストが失敗することを確認**
 
 Run: `pnpm --filter @vf/domain test -- Pipeline`
-Expected: FAIL（`../src/Episode/ProduceEpisode.saga.ts` が見つからない）
+Expected: FAIL（`../src/Episode/sagas/ProduceEpisode.saga.ts` が見つからない）
 
 - [ ] **Step 4: Saga を実装**
 
-`packages/core/domain/src/Episode/ProduceEpisode.saga.ts`:
+`packages/core/domain/src/Episode/sagas/ProduceEpisode.saga.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Cause from "effect/Cause";
@@ -2620,7 +2622,7 @@ export const ProduceEpisodeLive = ProduceEpisode.toLayer(
 
 - [ ] **Step 5: Policy を実装**
 
-`packages/core/domain/src/Episode/EpisodeOrchestration.policy.ts`:
+`packages/core/domain/src/Episode/policies/EpisodeOrchestration.policy.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Effect from "effect/Effect";
@@ -2704,7 +2706,7 @@ export const EpisodeOrchestrationLive = EpisodeOrchestration.toLayer(
 );
 ```
 
-`packages/core/domain/src/Episode/ReviewDeadline.policy.ts`:
+`packages/core/domain/src/Episode/policies/ReviewDeadline.policy.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Duration from "effect/Duration";
@@ -2734,7 +2736,7 @@ export const ReviewDeadlineLive = ReviewDeadline.toLayer(
 );
 ```
 
-`packages/core/domain/src/Episode/JobDeadline.policy.ts`:
+`packages/core/domain/src/Episode/policies/JobDeadline.policy.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Duration from "effect/Duration";
@@ -2767,7 +2769,7 @@ export const JobDeadlineLive = JobDeadline.toLayer(
 );
 ```
 
-`packages/core/domain/src/Episode/Notifications.policy.ts`:
+`packages/core/domain/src/Episode/policies/Notifications.policy.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Effect from "effect/Effect";
@@ -2891,7 +2893,7 @@ git commit -m "feat(domain): ProduceEpisode Saga と Policy を追加し、walki
 ### Task 8: 状態の View と運用 API
 
 **Files:**
-- Create: `packages/core/domain/src/Episode/EpisodeStatus.view.ts`, `packages/core/domain/src/OperatorApi.api.ts`, `packages/core/domain/src/JobsApi.api.ts`
+- Create: `packages/core/domain/src/Episode/views/EpisodeStatus.view.ts`, `packages/core/domain/src/api/OperatorApi.api.ts`, `packages/core/domain/src/api/JobsApi.api.ts`
 - Modify: `packages/core/domain/src/VideoFactory.model.ts`（views に追加）
 - Test: `packages/core/domain/test/Pipeline.story.test.ts`（View の確認を追加）
 
@@ -2899,7 +2901,7 @@ git commit -m "feat(domain): ProduceEpisode Saga と Policy を追加し、walki
 
 `packages/core/domain/test/Pipeline.story.test.ts` の先頭の import 群に次の1行を追加:
 ```ts
-import { EpisodeStatus } from "../src/Episode/EpisodeStatus.view.ts";
+import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
 ```
 
 同じファイルの末尾に追加:
@@ -2973,7 +2975,7 @@ Expected: FAIL（`EpisodeStatus.view.ts` が見つからない）
 
 - [ ] **Step 3: 実装**
 
-`packages/core/domain/src/Episode/EpisodeStatus.view.ts`:
+`packages/core/domain/src/Episode/views/EpisodeStatus.view.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Schema from "effect/Schema";
@@ -3075,7 +3077,7 @@ export class EpisodeStatus extends Domain.View(
 ) {}
 ```
 
-`packages/core/domain/src/OperatorApi.api.ts`:
+`packages/core/domain/src/api/OperatorApi.api.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import { VideoFactory } from "./VideoFactory.model.ts";
@@ -3101,7 +3103,7 @@ export class OperatorApi extends Domain.Api(
 ) {}
 ```
 
-`packages/core/domain/src/JobsApi.api.ts`:
+`packages/core/domain/src/api/JobsApi.api.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import { VideoFactory } from "./VideoFactory.model.ts";
@@ -3470,7 +3472,7 @@ export const memoryArtifactStore = () => {
 
 `packages/core/adapters/src/LogNotifier.ts`:
 ```ts
-import { Notifier } from "@vf/domain/Production/Notifier";
+import { Notifier } from "@vf/domain/External/Notifier";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -3567,7 +3569,7 @@ Expected: FAIL（`../src/fxDaily.ts` が見つからない）
 
 `packages/genres/fx-daily/src/fxDaily.ts`:
 ```ts
-import { PackId } from "@vf/domain/Episode/Episode.id";
+import { PackId } from "@vf/domain/Episode/aggregate/Episode.id";
 import type { GenrePack } from "@vf/domain/Pack/GenrePack";
 
 /** FX の朝の日次。NY クローズの30分後に、直近24時間を対象に開始する。 */
@@ -3715,7 +3717,7 @@ describe("windowBefore", () => {
 `apps/pipeline/test/cron.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
-import { PackId } from "@vf/domain/Episode/Episode.id";
+import { PackId } from "@vf/domain/Episode/aggregate/Episode.id";
 import type { GenrePack } from "@vf/domain/Pack/GenrePack";
 import { fxDaily } from "@vf/genre-fx-daily/fxDaily";
 import * as Effect from "effect/Effect";
@@ -4087,10 +4089,10 @@ describe("AccessConfig", () => {
 import { describe, expect, it } from "@effect/vitest";
 import { ArtifactStore, memoryArtifactStore } from "@vf/adapters/ArtifactStore";
 import { verifyJobToken } from "@vf/adapters/JobToken";
-import { PackId, RunId } from "@vf/domain/Episode/Episode.id";
-import { Channel } from "@vf/domain/Production/Channel.external";
-import { Newsroom } from "@vf/domain/Production/Newsroom.external";
-import { Studio } from "@vf/domain/Production/Studio.external";
+import { PackId, RunId } from "@vf/domain/Episode/aggregate/Episode.id";
+import { Channel } from "@vf/domain/External/Channel.external";
+import { Newsroom } from "@vf/domain/External/Newsroom.external";
+import { Studio } from "@vf/domain/External/Studio.external";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import { isUserFacing } from "alchemy/UserFacingError";
 import * as Effect from "effect/Effect";
@@ -4214,7 +4216,7 @@ export const findPack = (packId: string): GenrePack | undefined =>
 
 `apps/pipeline/src/cron.ts`:
 ```ts
-import type { RequestEpisode } from "@vf/domain/Episode/RequestEpisode.command";
+import type { RequestEpisode } from "@vf/domain/Episode/commands/RequestEpisode.command";
 import type { GenrePack } from "@vf/domain/Pack/GenrePack";
 import { planEpisodeStart } from "@vf/domain/Schedule/planEpisodeStart";
 import * as Effect from "effect/Effect";
@@ -4261,7 +4263,7 @@ export const requestPlanned = <E, R>(
 
 `apps/pipeline/src/manualStart.ts`:
 ```ts
-import { runIdOf } from "@vf/domain/Episode/Episode.id";
+import { runIdOf } from "@vf/domain/Episode/aggregate/Episode.id";
 import {
   latestSessionClose,
   sessionCloseOn,
@@ -4488,10 +4490,10 @@ export const R2ArtifactStore = Layer.effect(
 ```ts
 import { ArtifactStore } from "@vf/adapters/ArtifactStore";
 import { signJobToken } from "@vf/adapters/JobToken";
-import type { RunId } from "@vf/domain/Episode/Episode.id";
-import { Channel } from "@vf/domain/Production/Channel.external";
-import { Newsroom } from "@vf/domain/Production/Newsroom.external";
-import { Studio } from "@vf/domain/Production/Studio.external";
+import type { RunId } from "@vf/domain/Episode/aggregate/Episode.id";
+import { Channel } from "@vf/domain/External/Channel.external";
+import { Newsroom } from "@vf/domain/External/Newsroom.external";
+import { Studio } from "@vf/domain/External/Studio.external";
 import { UserFacingError } from "alchemy/UserFacingError";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
@@ -4817,7 +4819,7 @@ Expected: FAIL（`../src/OperatorHttp.ts` が見つからない）
 `apps/pipeline/src/OperatorHttp.ts`:
 ```ts
 import * as DomainHttp from "@alchemy.run/domain/Http";
-import { OperatorApi } from "@vf/domain/OperatorApi.api";
+import { OperatorApi } from "@vf/domain/api/OperatorApi.api";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as HttpApi from "effect/http-api/HttpApi";
@@ -4924,8 +4926,8 @@ export const PipelineApiLive = Layer.mergeAll(OperatorHttp.layerFor(PipelineApi)
 `apps/pipeline/src/JobCallback.ts`:
 ```ts
 import { verifyJobToken } from "@vf/adapters/JobToken";
-import { RunId } from "@vf/domain/Episode/Episode.id";
-import { JobResult } from "@vf/domain/Episode/Values";
+import { RunId } from "@vf/domain/Episode/aggregate/Episode.id";
+import { JobResult } from "@vf/domain/Episode/values/Values";
 import * as Effect from "effect/Effect";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Redacted from "effect/Redacted";
@@ -5055,8 +5057,8 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as DomainCloudflare from "@alchemy.run/domain/Cloudflare";
 import * as Model from "@alchemy.run/domain/Model";
 import { LogNotifier } from "@vf/adapters/LogNotifier";
-import { JobsApi } from "@vf/domain/JobsApi.api";
-import { OperatorApi } from "@vf/domain/OperatorApi.api";
+import { JobsApi } from "@vf/domain/api/JobsApi.api";
+import { OperatorApi } from "@vf/domain/api/OperatorApi.api";
 import { VideoFactory, VideoFactoryHandlers } from "@vf/domain/VideoFactory.model";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -5329,19 +5331,19 @@ Saga と集約は Task 5・7 で実装済み。ここでは各分岐を Story �
 ```ts
 import { Story } from "@alchemy.run/domain/Story";
 import { it } from "@effect/vitest";
-import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
-import { EpisodeStatus } from "../src/Episode/EpisodeStatus.view.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { RejectEpisode } from "../src/Episode/RejectEpisode.command.ts";
+import { ApproveScript } from "../src/Episode/commands/ApproveScript.command.ts";
+import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
+import { RejectEpisode } from "../src/Episode/commands/RejectEpisode.command.ts";
 import {
   RequestRevision,
   RevisionLimitReached,
   RevisionRequested,
-} from "../src/Episode/RequestRevision.command.ts";
-import { EpisodeRejected, ScriptApproved } from "../src/Episode/SharedEvents.ts";
-import { StaleRevision } from "../src/Episode/StaleRevision.rejection.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+} from "../src/Episode/commands/RequestRevision.command.ts";
+import { EpisodeRejected, ScriptApproved } from "../src/Episode/events/SharedEvents.ts";
+import { StaleRevision } from "../src/Episode/rejections/StaleRevision.rejection.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
 import {
   collectAndSelect,
@@ -5497,15 +5499,15 @@ git commit -m "test(domain): レビューの却下・タイムアウト・上限
 ```ts
 import { Story } from "@alchemy.run/domain/Story";
 import { it } from "@effect/vitest";
-import { EpisodeStatus } from "../src/Episode/EpisodeStatus.view.ts";
-import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { JobFinished } from "../src/Episode/SharedEvents.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
+import { EpisodeFailed } from "../src/Episode/commands/MarkFailed.command.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { RecordJobResult } from "../src/Episode/commands/RecordJobResult.command.ts";
+import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
+import { JobFinished } from "../src/Episode/events/SharedEvents.ts";
+import { Newsroom } from "../src/External/Newsroom.external.ts";
+import { StageFailure } from "../src/External/StageFailure.rejection.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
 import {
   collectAndSelect,
@@ -5712,16 +5714,16 @@ git commit -m "test(domain): レンダリングジョブの再試行・期限・
 ```ts
 import { Story } from "@alchemy.run/domain/Story";
 import { it } from "@effect/vitest";
-import { EpisodeStatus } from "../src/Episode/EpisodeStatus.view.ts";
-import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { EpisodeRetried, RetryEpisode } from "../src/Episode/RetryEpisode.command.ts";
-import { JobFinished } from "../src/Episode/SharedEvents.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
+import { EpisodeFailed } from "../src/Episode/commands/MarkFailed.command.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { RecordJobResult } from "../src/Episode/commands/RecordJobResult.command.ts";
+import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
+import { EpisodeRetried, RetryEpisode } from "../src/Episode/commands/RetryEpisode.command.ts";
+import { JobFinished } from "../src/Episode/events/SharedEvents.ts";
+import { Newsroom } from "../src/External/Newsroom.external.ts";
+import { StageFailure } from "../src/External/StageFailure.rejection.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { ART, ep, key, makeStory, PACK, RUN, settings, WINDOW } from "./fixtures.ts";
 import {
   collectAndSelect,
@@ -5912,15 +5914,15 @@ import {
   ApprovePublish,
   NotAwaitingPublish,
   PublishApproved,
-} from "../src/Episode/ApprovePublish.command.ts";
-import { EpisodeStatus } from "../src/Episode/EpisodeStatus.view.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { RejectEpisode } from "../src/Episode/RejectEpisode.command.ts";
-import { EpisodeRejected } from "../src/Episode/SharedEvents.ts";
-import { PublishApprovalRequested } from "../src/Episode/SubmitForPublish.command.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+} from "../src/Episode/commands/ApprovePublish.command.ts";
+import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
+import { RejectEpisode } from "../src/Episode/commands/RejectEpisode.command.ts";
+import { EpisodeRejected } from "../src/Episode/events/SharedEvents.ts";
+import { PublishApprovalRequested } from "../src/Episode/commands/SubmitForPublish.command.ts";
+import { Newsroom } from "../src/External/Newsroom.external.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
 import { collectAndSelect, publish, renderSucceeds, requestEpisode } from "./steps.ts";
 
@@ -5985,22 +5987,22 @@ it.effect("公開の承認待ちで却下されたら、公開せずに Saga は
 ```ts
 import { Story } from "@alchemy.run/domain/Story";
 import { it } from "@effect/vitest";
-import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
-import { NotAwaitingReview } from "../src/Episode/NotAwaitingReview.rejection.ts";
-import { EpisodePublished } from "../src/Episode/RecordPublished.command.ts";
+import { ApproveScript } from "../src/Episode/commands/ApproveScript.command.ts";
+import { NotAwaitingReview } from "../src/Episode/rejections/NotAwaitingReview.rejection.ts";
+import { EpisodePublished } from "../src/Episode/commands/RecordPublished.command.ts";
 import {
   AlreadyTerminal,
   NotRequested,
   RejectEpisode,
-} from "../src/Episode/RejectEpisode.command.ts";
+} from "../src/Episode/commands/RejectEpisode.command.ts";
 import {
   AlreadyRequested,
   EpisodeRequested,
   RequestEpisode,
-} from "../src/Episode/RequestEpisode.command.ts";
-import { RequestRevision } from "../src/Episode/RequestRevision.command.ts";
-import { NotFailed, RetryEpisode } from "../src/Episode/RetryEpisode.command.ts";
-import { EpisodeRejected } from "../src/Episode/SharedEvents.ts";
+} from "../src/Episode/commands/RequestEpisode.command.ts";
+import { RequestRevision } from "../src/Episode/commands/RequestRevision.command.ts";
+import { NotFailed, RetryEpisode } from "../src/Episode/commands/RetryEpisode.command.ts";
+import { EpisodeRejected } from "../src/Episode/events/SharedEvents.ts";
 import { ep, makeStory, PACK, RUN, settings, WINDOW } from "./fixtures.ts";
 
 // イベントを起こさない拒否だけを given で検証する（given は Policy を起動しないので Saga も動かない）。
@@ -6105,7 +6107,7 @@ import * as Verify from "@alchemy.run/domain/Verify";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { Episode } from "../src/Episode/Episode.aggregate.ts";
+import { Episode } from "../src/Episode/aggregate/Episode.aggregate.ts";
 
 const RULES = [
   "RevisionWithinLimit",

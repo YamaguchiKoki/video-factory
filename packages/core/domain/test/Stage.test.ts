@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import { nextStage, STAGES, stagesBefore } from "../src/Episode/Stage.ts";
-import { runIdOf, sagaKeyOf, PackId } from "../src/Episode/Episode.id.ts";
+import { nextStage, STAGES, stagesBefore } from "../src/Episode/values/Stage.ts";
+import { runIdOf, sagaKeyOf, PackId } from "../src/Episode/aggregate/Episode.id.ts";
 
 describe("Stage", () => {
   it("全ステージをパイプラインの順に並べる", () => {

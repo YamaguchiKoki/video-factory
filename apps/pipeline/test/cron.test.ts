@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { PackId } from "@vf/domain/Episode/Episode.id";
+import { PackId } from "@vf/domain/Episode/aggregate/Episode.id";
 import type { GenrePack } from "@vf/domain/Pack/GenrePack";
 import { fxDaily } from "@vf/genre-fx-daily/fxDaily";
 import * as Effect from "effect/Effect";

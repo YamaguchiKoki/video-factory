@@ -1,9 +1,9 @@
 import { ArtifactStore } from "@vf/adapters/ArtifactStore";
 import { signJobToken } from "@vf/adapters/JobToken";
-import type { RunId } from "@vf/domain/Episode/Episode.id";
-import { Channel } from "@vf/domain/Production/Channel.external";
-import { Newsroom } from "@vf/domain/Production/Newsroom.external";
-import { Studio } from "@vf/domain/Production/Studio.external";
+import type { RunId } from "@vf/domain/Episode/aggregate/Episode.id";
+import { Channel } from "@vf/domain/External/Channel.external";
+import { Newsroom } from "@vf/domain/External/Newsroom.external";
+import { Studio } from "@vf/domain/External/Studio.external";
 import { UserFacingError } from "alchemy/UserFacingError";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";

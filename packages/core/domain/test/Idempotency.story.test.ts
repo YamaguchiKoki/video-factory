@@ -1,31 +1,35 @@
 import { Story } from "@alchemy.run/domain/Story";
 import { describe, it } from "@effect/vitest";
 import * as Layer from "effect/Layer";
-import { PublishApproved } from "../src/Episode/ApprovePublish.command.ts";
-import { Episode } from "../src/Episode/Episode.aggregate.ts";
-import { PackId, RunId, sagaKeyOf } from "../src/Episode/Episode.id.ts";
-import type { EpisodeSettings } from "../src/Episode/EpisodeSettings.ts";
-import { ExpireReview } from "../src/Episode/ExpireReview.command.ts";
-import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { EpisodeRequested } from "../src/Episode/RequestEpisode.command.ts";
-import { EpisodeRetried, RetryEpisode } from "../src/Episode/RetryEpisode.command.ts";
-import { EpisodeRejected, JobFinished, ScriptApproved } from "../src/Episode/SharedEvents.ts";
-import { JobStarted, StartJob } from "../src/Episode/StartJob.command.ts";
+import { PublishApproved } from "../src/Episode/commands/ApprovePublish.command.ts";
+import { Episode } from "../src/Episode/aggregate/Episode.aggregate.ts";
+import { PackId, RunId, sagaKeyOf } from "../src/Episode/aggregate/Episode.id.ts";
+import type { EpisodeSettings } from "../src/Episode/values/EpisodeSettings.ts";
+import { ExpireReview } from "../src/Episode/commands/ExpireReview.command.ts";
+import { EpisodeFailed } from "../src/Episode/commands/MarkFailed.command.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
+import { EpisodeRequested } from "../src/Episode/commands/RequestEpisode.command.ts";
+import { EpisodeRetried, RetryEpisode } from "../src/Episode/commands/RetryEpisode.command.ts";
+import {
+  EpisodeRejected,
+  JobFinished,
+  ScriptApproved,
+} from "../src/Episode/events/SharedEvents.ts";
+import { JobStarted, StartJob } from "../src/Episode/commands/StartJob.command.ts";
 import {
   PublishApprovalRequested,
   SubmitForPublish,
-} from "../src/Episode/SubmitForPublish.command.ts";
+} from "../src/Episode/commands/SubmitForPublish.command.ts";
 import {
   ScriptSubmittedForReview,
   SubmitForReview,
-} from "../src/Episode/SubmitForReview.command.ts";
-import { Channel } from "../src/Production/Channel.external.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { memoryNotifier } from "../src/Production/Notifier.ts";
-import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+} from "../src/Episode/commands/SubmitForReview.command.ts";
+import { Channel } from "../src/External/Channel.external.ts";
+import { Newsroom } from "../src/External/Newsroom.external.ts";
+import { memoryNotifier } from "../src/External/Notifier.ts";
+import { StageFailure } from "../src/External/StageFailure.rejection.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { VideoFactory, VideoFactoryHandlers } from "../src/VideoFactory.model.ts";
 
 const story = Story.make(VideoFactory, {

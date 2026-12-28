@@ -1,21 +1,21 @@
 import { Story } from "@alchemy.run/domain/Story";
 import { it } from "@effect/vitest";
-import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
-import { NotAwaitingReview } from "../src/Episode/NotAwaitingReview.rejection.ts";
-import { EpisodePublished } from "../src/Episode/RecordPublished.command.ts";
+import { ApproveScript } from "../src/Episode/commands/ApproveScript.command.ts";
+import { NotAwaitingReview } from "../src/Episode/rejections/NotAwaitingReview.rejection.ts";
+import { EpisodePublished } from "../src/Episode/commands/RecordPublished.command.ts";
 import {
   AlreadyTerminal,
   NotRequested,
   RejectEpisode,
-} from "../src/Episode/RejectEpisode.command.ts";
+} from "../src/Episode/commands/RejectEpisode.command.ts";
 import {
   AlreadyRequested,
   EpisodeRequested,
   RequestEpisode,
-} from "../src/Episode/RequestEpisode.command.ts";
-import { RequestRevision } from "../src/Episode/RequestRevision.command.ts";
-import { NotFailed, RetryEpisode } from "../src/Episode/RetryEpisode.command.ts";
-import { EpisodeRejected } from "../src/Episode/SharedEvents.ts";
+} from "../src/Episode/commands/RequestEpisode.command.ts";
+import { RequestRevision } from "../src/Episode/commands/RequestRevision.command.ts";
+import { NotFailed, RetryEpisode } from "../src/Episode/commands/RetryEpisode.command.ts";
+import { EpisodeRejected } from "../src/Episode/events/SharedEvents.ts";
 import { ep, makeStory, PACK, RUN, settings, WINDOW } from "./fixtures.ts";
 
 // イベントを起こさない拒否だけを given で検証する（given は Policy を起動しないので Saga も動かない）。

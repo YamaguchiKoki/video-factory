@@ -1,10 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 import { ArtifactStore, memoryArtifactStore } from "@vf/adapters/ArtifactStore";
 import { verifyJobToken } from "@vf/adapters/JobToken";
-import { PackId, RunId } from "@vf/domain/Episode/Episode.id";
-import { Channel } from "@vf/domain/Production/Channel.external";
-import { Newsroom } from "@vf/domain/Production/Newsroom.external";
-import { Studio } from "@vf/domain/Production/Studio.external";
+import { PackId, RunId } from "@vf/domain/Episode/aggregate/Episode.id";
+import { Channel } from "@vf/domain/External/Channel.external";
+import { Newsroom } from "@vf/domain/External/Newsroom.external";
+import { Studio } from "@vf/domain/External/Studio.external";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import { isUserFacing } from "alchemy/UserFacingError";
 import * as Effect from "effect/Effect";

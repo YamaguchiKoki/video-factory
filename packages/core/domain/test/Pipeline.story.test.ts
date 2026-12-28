@@ -1,18 +1,21 @@
 import { Story } from "@alchemy.run/domain/Story";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
-import { EpisodeStatus } from "../src/Episode/EpisodeStatus.view.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { RejectEpisode } from "../src/Episode/RejectEpisode.command.ts";
-import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { RequestRevision, RevisionRequested } from "../src/Episode/RequestRevision.command.ts";
-import { EpisodeRejected, ScriptApproved } from "../src/Episode/SharedEvents.ts";
-import { JobStarted } from "../src/Episode/StartJob.command.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+import { ApproveScript } from "../src/Episode/commands/ApproveScript.command.ts";
+import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { RejectEpisode } from "../src/Episode/commands/RejectEpisode.command.ts";
+import { EpisodeFailed } from "../src/Episode/commands/MarkFailed.command.ts";
+import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
+import {
+  RequestRevision,
+  RevisionRequested,
+} from "../src/Episode/commands/RequestRevision.command.ts";
+import { EpisodeRejected, ScriptApproved } from "../src/Episode/events/SharedEvents.ts";
+import { JobStarted } from "../src/Episode/commands/StartJob.command.ts";
+import { Newsroom } from "../src/External/Newsroom.external.ts";
+import { StageFailure } from "../src/External/StageFailure.rejection.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
 
 const throughResolveVisuals = () => [

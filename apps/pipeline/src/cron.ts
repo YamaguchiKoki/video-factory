@@ -1,4 +1,4 @@
-import type { RequestEpisode } from "@vf/domain/Episode/RequestEpisode.command";
+import type { RequestEpisode } from "@vf/domain/Episode/commands/RequestEpisode.command";
 import type { GenrePack } from "@vf/domain/Pack/GenrePack";
 import { planEpisodeStart } from "@vf/domain/Schedule/planEpisodeStart";
 import * as Effect from "effect/Effect";

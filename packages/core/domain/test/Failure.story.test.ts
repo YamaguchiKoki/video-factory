@@ -1,15 +1,15 @@
 import { Story } from "@alchemy.run/domain/Story";
 import { it } from "@effect/vitest";
-import { EpisodeStatus } from "../src/Episode/EpisodeStatus.view.ts";
-import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { EpisodeRetried, RetryEpisode } from "../src/Episode/RetryEpisode.command.ts";
-import { JobFinished } from "../src/Episode/SharedEvents.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
+import { EpisodeFailed } from "../src/Episode/commands/MarkFailed.command.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { RecordJobResult } from "../src/Episode/commands/RecordJobResult.command.ts";
+import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
+import { EpisodeRetried, RetryEpisode } from "../src/Episode/commands/RetryEpisode.command.ts";
+import { JobFinished } from "../src/Episode/events/SharedEvents.ts";
+import { Newsroom } from "../src/External/Newsroom.external.ts";
+import { StageFailure } from "../src/External/StageFailure.rejection.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { ART, ep, key, makeStory, PACK, RUN, settings, WINDOW } from "./fixtures.ts";
 import {
   collectAndSelect,

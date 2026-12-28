@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { PackId } from "../src/Episode/Episode.id.ts";
+import { PackId } from "../src/Episode/aggregate/Episode.id.ts";
 import {
   planEpisodeStart,
   sessionCloseOn,

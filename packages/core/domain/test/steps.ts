@@ -1,17 +1,20 @@
 import { Story } from "@alchemy.run/domain/Story";
-import { PublishStarted } from "../src/Episode/BeginPublish.command.ts";
-import { EpisodePublished } from "../src/Episode/RecordPublished.command.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
-import { RequestEpisode, EpisodeRequested } from "../src/Episode/RequestEpisode.command.ts";
-import { JobFinished } from "../src/Episode/SharedEvents.ts";
-import { JobStarted } from "../src/Episode/StartJob.command.ts";
-import { ScriptSubmittedForReview } from "../src/Episode/SubmitForReview.command.ts";
-import type { EpisodeSettings } from "../src/Episode/EpisodeSettings.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { Channel } from "../src/Production/Channel.external.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+import { PublishStarted } from "../src/Episode/commands/BeginPublish.command.ts";
+import { EpisodePublished } from "../src/Episode/commands/RecordPublished.command.ts";
+import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
+import { RecordJobResult } from "../src/Episode/commands/RecordJobResult.command.ts";
+import {
+  RequestEpisode,
+  EpisodeRequested,
+} from "../src/Episode/commands/RequestEpisode.command.ts";
+import { JobFinished } from "../src/Episode/events/SharedEvents.ts";
+import { JobStarted } from "../src/Episode/commands/StartJob.command.ts";
+import { ScriptSubmittedForReview } from "../src/Episode/commands/SubmitForReview.command.ts";
+import type { EpisodeSettings } from "../src/Episode/values/EpisodeSettings.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { Channel } from "../src/External/Channel.external.ts";
+import { Newsroom } from "../src/External/Newsroom.external.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { ART, ep, key, PACK, RUN, WINDOW } from "./fixtures.ts";
 
 /** Episode を開始し、EpisodeRequested を確認する。 */

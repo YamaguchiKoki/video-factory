@@ -1,12 +1,12 @@
 import { Story } from "@alchemy.run/domain/Story";
 import * as Layer from "effect/Layer";
-import { Episode } from "../src/Episode/Episode.aggregate.ts";
-import { PackId, RunId, sagaKeyOf } from "../src/Episode/Episode.id.ts";
-import type { EpisodeSettings } from "../src/Episode/EpisodeSettings.ts";
-import { Channel } from "../src/Production/Channel.external.ts";
-import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { memoryNotifier } from "../src/Production/Notifier.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+import { Episode } from "../src/Episode/aggregate/Episode.aggregate.ts";
+import { PackId, RunId, sagaKeyOf } from "../src/Episode/aggregate/Episode.id.ts";
+import type { EpisodeSettings } from "../src/Episode/values/EpisodeSettings.ts";
+import { Channel } from "../src/External/Channel.external.ts";
+import { Newsroom } from "../src/External/Newsroom.external.ts";
+import { memoryNotifier } from "../src/External/Notifier.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { VideoFactory, VideoFactoryHandlers } from "../src/VideoFactory.model.ts";
 
 export const RUN = RunId.make("fx-daily:2026-12-24");

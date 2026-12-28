@@ -1,5 +1,5 @@
-import { type PackId, type RunId, runIdOf } from "../Episode/Episode.id.ts";
-import type { Window } from "../Episode/Values.ts";
+import { type PackId, type RunId, runIdOf } from "../Episode/aggregate/Episode.id.ts";
+import type { Window } from "../Episode/values/Values.ts";
 import { addDays, formatLocalDate, localDateOf, zonedTimeToUtc } from "./zonedTime.ts";
 
 /** 「いつのセッション終了を基準に、いつ始めるか」。ジャンルに依存しない。 */

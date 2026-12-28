@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
-import { PackId } from "../Episode/Episode.id.ts";
-import { EpisodeSettings } from "../Episode/EpisodeSettings.ts";
+import { PackId } from "../Episode/aggregate/Episode.id.ts";
+import { EpisodeSettings } from "../Episode/values/EpisodeSettings.ts";
 
 const HourMinute = Schema.String.check(Schema.isPattern(/^([01]\d|2[0-3]):[0-5]\d$/));
 

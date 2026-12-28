@@ -1,15 +1,15 @@
 import * as Domain from "@alchemy.run/domain";
 import * as Layer from "effect/Layer";
-import { Episode } from "./Episode/Episode.aggregate.ts";
+import { Episode } from "./Episode/aggregate/Episode.aggregate.ts";
 import {
   EpisodeOrchestration,
   EpisodeOrchestrationLive,
-} from "./Episode/EpisodeOrchestration.policy.ts";
-import { EpisodeStatus } from "./Episode/EpisodeStatus.view.ts";
-import { JobDeadline, JobDeadlineLive } from "./Episode/JobDeadline.policy.ts";
-import { Notifications, NotificationsLive } from "./Episode/Notifications.policy.ts";
-import { ProduceEpisode, ProduceEpisodeLive } from "./Episode/ProduceEpisode.saga.ts";
-import { ReviewDeadline, ReviewDeadlineLive } from "./Episode/ReviewDeadline.policy.ts";
+} from "./Episode/policies/EpisodeOrchestration.policy.ts";
+import { EpisodeStatus } from "./Episode/views/EpisodeStatus.view.ts";
+import { JobDeadline, JobDeadlineLive } from "./Episode/policies/JobDeadline.policy.ts";
+import { Notifications, NotificationsLive } from "./Episode/policies/Notifications.policy.ts";
+import { ProduceEpisode, ProduceEpisodeLive } from "./Episode/sagas/ProduceEpisode.saga.ts";
+import { ReviewDeadline, ReviewDeadlineLive } from "./Episode/policies/ReviewDeadline.policy.ts";
 
 export class VideoFactory extends Domain.Model("VideoFactory", {
   aggregates: [Episode],

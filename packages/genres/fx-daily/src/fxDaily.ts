@@ -1,4 +1,4 @@
-import { PackId } from "@vf/domain/Episode/Episode.id";
+import { PackId } from "@vf/domain/Episode/aggregate/Episode.id";
 import type { GenrePack } from "@vf/domain/Pack/GenrePack";
 
 /** FX の朝の日次。NY クローズの30分後に、直近24時間を対象に開始する。 */

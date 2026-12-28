@@ -1,6 +1,6 @@
 import { verifyJobToken } from "@vf/adapters/JobToken";
-import { RunId } from "@vf/domain/Episode/Episode.id";
-import { JobResult } from "@vf/domain/Episode/Values";
+import { RunId } from "@vf/domain/Episode/aggregate/Episode.id";
+import { JobResult } from "@vf/domain/Episode/values/Values";
 import * as Effect from "effect/Effect";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Redacted from "effect/Redacted";

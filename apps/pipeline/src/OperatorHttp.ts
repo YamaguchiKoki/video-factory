@@ -1,5 +1,5 @@
 import * as DomainHttp from "@alchemy.run/domain/Http";
-import { OperatorApi } from "@vf/domain/OperatorApi.api";
+import { OperatorApi } from "@vf/domain/api/OperatorApi.api";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as HttpApi from "effect/http-api/HttpApi";

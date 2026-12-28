@@ -2,7 +2,7 @@ import * as Verify from "@alchemy.run/domain/Verify";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { Episode } from "../src/Episode/Episode.aggregate.ts";
+import { Episode } from "../src/Episode/aggregate/Episode.aggregate.ts";
 
 const RULES = [
   "RevisionWithinLimit",

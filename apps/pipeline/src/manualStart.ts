@@ -1,4 +1,4 @@
-import { runIdOf } from "@vf/domain/Episode/Episode.id";
+import { runIdOf } from "@vf/domain/Episode/aggregate/Episode.id";
 import {
   latestSessionClose,
   sessionCloseOn,

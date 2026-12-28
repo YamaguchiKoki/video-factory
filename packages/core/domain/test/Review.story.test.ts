@@ -1,18 +1,18 @@
 import { Story } from "@alchemy.run/domain/Story";
 import { it } from "@effect/vitest";
-import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
-import { EpisodeStatus } from "../src/Episode/EpisodeStatus.view.ts";
-import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
-import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
-import { RejectEpisode } from "../src/Episode/RejectEpisode.command.ts";
+import { ApproveScript } from "../src/Episode/commands/ApproveScript.command.ts";
+import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
+import { RejectEpisode } from "../src/Episode/commands/RejectEpisode.command.ts";
 import {
   RequestRevision,
   RevisionLimitReached,
   RevisionRequested,
-} from "../src/Episode/RequestRevision.command.ts";
-import { EpisodeRejected, ScriptApproved } from "../src/Episode/SharedEvents.ts";
-import { StaleRevision } from "../src/Episode/StaleRevision.rejection.ts";
-import { Studio } from "../src/Production/Studio.external.ts";
+} from "../src/Episode/commands/RequestRevision.command.ts";
+import { EpisodeRejected, ScriptApproved } from "../src/Episode/events/SharedEvents.ts";
+import { StaleRevision } from "../src/Episode/rejections/StaleRevision.rejection.ts";
+import { Studio } from "../src/External/Studio.external.ts";
 import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
 import {
   collectAndSelect,

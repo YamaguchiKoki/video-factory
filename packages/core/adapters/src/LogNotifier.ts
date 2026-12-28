@@ -1,4 +1,4 @@
-import { Notifier } from "@vf/domain/Production/Notifier";
+import { Notifier } from "@vf/domain/External/Notifier";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
