@@ -1,0 +1,16 @@
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+import { EpisodeRejected, ScriptApproved } from "./SharedEvents.ts";
+
+export class ExpireReview extends Domain.Command(
+  "ExpireReview",
+  {
+    input: { runId: RunId, revision: Schema.Int },
+    events: [EpisodeRejected, ScriptApproved],
+  },
+  {
+    description:
+      "レビューの期限。まだその revision を待っていれば onTimeout に従う。予約して使うので拒否しない。",
+  },
+) {}
