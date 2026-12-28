@@ -60,8 +60,8 @@
 ### 3.2 ステージ
 
 ```
-Cron Trigger（パックの schedule）
-  │ StartEpisode(pack, window)
+Cron Trigger（パックの schedule） / 手動起動（運用 API）
+  │ RequestEpisode(runId, packId, window, settings, trigger)
   ▼
 Episode 集約 ── EpisodeRequested ──▶ Policy が Saga を起動
   ▼
@@ -108,12 +108,12 @@ Saga はジョブからの完了 signal を `DurableDeferred` で待つ。20〜4
 
 | リソース | 用途 |
 |---|---|
-| Worker（`apps/pipeline`） | Domain のホスト、Cron、レビュー UI（Static Assets）、Layer の組み立て |
+| Worker（`apps/pipeline`） | Domain のホスト、Cron、運用 API（Cloudflare Access の背後）、ジョブのコールバック、Layer の組み立て。レビュー UI（Static Assets）はサブプロジェクト2で追加する（§5.4） |
 | Durable Objects | Episode 集約・Saga run（alchemy Domain が管理） |
 | R2 | 成果物（`runs/{runId}/...`）、TTS キャッシュ、市場データキャッシュ |
 | Containers（`apps/renderer`） | `/render`（Remotion）、暫定の `/resolve`（Node 依存のビジュアル解決） |
 | Cron Triggers | パックの schedule による起動 |
-| Secrets | Anthropic / Google / YouTube OAuth リフレッシュトークン / Discord Webhook |
+| Secrets | `JOB_TOKEN_SECRET`（ジョブのコールバック用トークンの HMAC 鍵）、`ACCESS_ISSUER` / `ACCESS_AUD`（Cloudflare Access の JWT の検証）。サブプロジェクト2以降で Anthropic / Google / YouTube OAuth リフレッシュトークン / Discord Webhook を追加する |
 
 Containers の上限（2026-12 時点）: 定義済み最大 `standard-4`（4 vCPU / 12 GiB / 20 GB）、カスタムで最大 8 vCPU / 24 GiB / 40 GB。
 
@@ -170,6 +170,13 @@ GenrePack {
 | `context` | 候補を生まない。Script で関連トピックの背景資料として LLM に渡す。期間は「最新号」単位 | FX Wave（日本語の週次 PDF。Claude API に PDF のまま渡す） |
 
 ### 4.3 成果物（R2: `runs/{runId}/`）
+
+**命名規則（暫定）**: `ArtifactMap` の名前は `"<stage>.<name>"`（例: `collect.items`、`script.r1`）とし、
+R2 キーは `runs/{runId}/<stage>/<name>.json` にする（例: `runs/fx-daily:2026-12-24/collect/items.json`）。
+サブプロジェクト1の stub（`apps/pipeline/src/StubStages.ts`）がこの規則で書く。サブプロジェクト2〜4の本物の
+アダプタもこの規則に従う。キーにはまだ Episode の試行（`attempt`）を含めないので、再開（`RetryEpisode`）は
+同じキーを上書きする。試行ごとに残す必要が出たら、そのとき規則を改める。下表のファイル名は `<name>` にあたる
+（`.json` 以外の成果物は、その拡張子を使う）。
 
 | ステージ | 成果物 | 内容 |
 |---|---|---|
@@ -353,14 +360,14 @@ Policy は集約の状態を読めないため、イベントに必要な値（a
 ### 6.5 ジャンルパックの読み込み
 
 - ジャンルパックは `apps/pipeline` が静的に import し、`packId` をキーにしたレジストリに登録する（実行時の動的ロードはしない）。
-- マニフェストはスキーマで検証し、テストで全パックを検証する。マニフェストが参照するプラグインの Layer が揃っていない場合は型エラーにする。
+- マニフェストはスキーマ（`GenrePack`。タイムゾーンは Intl.DateTimeFormat が受け付けるものに限る）で検証し、テスト（`apps/pipeline/test/packs.test.ts`）で全パックの検証と id の一意性を確かめる。マニフェストが参照するプラグインの Layer が揃っていない場合は型エラーにする。
 - パックに有効なビジュアル種別から、台本スキーマ（判別共用体）をパックごとに生成する。
 
 ## 7. リポジトリ構成
 
 ```
 apps/                         デプロイ単位（組み立てのみ。ロジックを持たない）
-  pipeline/                   Worker：Domain ホスト、Cron、レビュー UI、Layer の組み立て
+  pipeline/                   Worker：Domain ホスト、Cron、運用 API、レビュー UI（サブプロジェクト2）、Layer の組み立て
   renderer/                   コンテナ：/render（Remotion）、暫定 /resolve
                               ローカルの Remotion Studio とフィクスチャ
 packages/
@@ -382,7 +389,7 @@ alchemy.run.ts                スタック定義（stage: dev / prod）
 ```
 
 **依存の向き**: `apps → genres → plugins → core/domain`、`apps → core/adapters → core/domain`。
-`core/domain` は他のどのパッケージにも依存しない。パッケージの依存宣言と oxlint の import 制限で機械的に強制する。
+`core/domain` はワークスペースの他のパッケージ（adapters・apps・genres・plugins）にも、Cloudflare 固有の実装（`@alchemy.run/cloudflare`）にも依存しない（依存してよいのは `effect`・`alchemy`・`@alchemy.run/domain`）。パッケージの依存宣言と oxlint の import 制限（`.oxlintrc.json` の `no-restricted-imports`。サブパスや相対パスの import も対象）で機械的に強制する。genres は adapters・apps・`@alchemy.run/cloudflare` に、adapters と plugins は apps・genres に依存しない。
 
 ## 8. エラー処理
 
