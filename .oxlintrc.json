@@ -1,0 +1,29 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "categories": { "correctness": "error", "suspicious": "warn" },
+  "ignorePatterns": ["**/node_modules/**", ".alchemy/**"],
+  "overrides": [
+    {
+      "files": ["packages/core/domain/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              { "group": ["@alchemy.run/cloudflare*", "@vf/adapters*", "@vf/pipeline*", "@vf/genre-*", "@vf/plugin-*"], "message": "core/domain は @alchemy.run/domain と effect にのみ依存する" }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["packages/core/adapters/**", "packages/plugins/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          { "patterns": [{ "group": ["@vf/pipeline*", "@vf/genre-*"], "message": "apps / genres に依存してはいけない" }] }
+        ]
+      }
+    }
+  ]
+}
