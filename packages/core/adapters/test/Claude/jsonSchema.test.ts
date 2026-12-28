@@ -1,0 +1,77 @@
+import { makeScriptSchemas } from "@vf/domain/Content/Script";
+import { describe, expect, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
+import { toClaudeJsonSchema } from "../../src/Claude/jsonSchema.ts";
+
+/** すべての object ノードを集める。 */
+const objects = (node: unknown): Array<Record<string, unknown>> => {
+  if (Array.isArray(node)) return node.flatMap(objects);
+  if (node === null || typeof node !== "object") return [];
+  const record = node as Record<string, unknown>;
+  const children = Object.values(record).flatMap(objects);
+  return record["type"] === "object" ? [record, ...children] : children;
+};
+
+describe("toClaudeJsonSchema", () => {
+  const schema = Schema.Struct({
+    n: Schema.Int,
+    tags: Schema.Array(Schema.String).check(Schema.isMinLength(1)),
+    kind: Schema.Union([
+      Schema.Struct({ kind: Schema.Literal("a"), x: Schema.String }),
+      Schema.Struct({ kind: Schema.Literal("b") }),
+    ]),
+    note: Schema.optionalKey(Schema.String),
+  });
+  const json = JSON.stringify(toClaudeJsonSchema(schema));
+
+  it("数値・文字列・配列の制約のキーワードを除く", () => {
+    for (const keyword of ["minimum", "maximum", "minItems", "minLength", "pattern", "$schema"]) {
+      expect(json).not.toContain(`"${keyword}"`);
+    }
+  });
+
+  it("oneOf を anyOf にし、すべての object で追加のキーを禁じる", () => {
+    expect(json).not.toContain('"oneOf"');
+    const objectCount = json.match(/"type":"object"/g)?.length ?? 0;
+    const closed = json.match(/"additionalProperties":false/g)?.length ?? 0;
+    expect(closed).toBe(objectCount);
+  });
+
+  it("oneOf の共用体も anyOf にする", () => {
+    const exclusive = Schema.Union([Schema.String, Schema.Int], { mode: "oneOf" });
+    const out = JSON.stringify(toClaudeJsonSchema(Schema.Struct({ v: exclusive })));
+    expect(out).not.toContain('"oneOf"');
+    expect(out).toContain('"anyOf"');
+  });
+
+  it("省略できるキーは required に入れない", () => {
+    const root = toClaudeJsonSchema(schema) as { required: Array<string> };
+    expect(root.required).toEqual(["n", "tags", "kind"]);
+  });
+
+  it("定義があれば $defs に入れ、$ref は #/$defs を指す", () => {
+    const X = Schema.Struct({ a: Schema.String }).annotate({ identifier: "X" });
+    const root = toClaudeJsonSchema(Schema.Struct({ x: X, y: X }));
+    expect(root["$defs"]).toMatchObject({ X: { type: "object", additionalProperties: false } });
+    expect(JSON.stringify(root)).toContain('"$ref":"#/$defs/X"');
+  });
+
+  it("空の共用体（not）があれば例外にする（パックの設定の誤り）", () => {
+    expect(() => toClaudeJsonSchema(Schema.Struct({ never: Schema.Never }))).toThrow(/not/);
+  });
+
+  it("FX パックの台本スキーマを変換できる", () => {
+    const { Draft } = makeScriptSchemas({
+      scenes: ["price-chart", "headline-card", "key-number"],
+      cues: ["event-marker"],
+    });
+    const root = toClaudeJsonSchema(Draft);
+    const text = JSON.stringify(root);
+    for (const keyword of ["oneOf", "not", "minimum"]) {
+      expect(text).not.toContain(`"${keyword}"`);
+    }
+    const all = objects(root);
+    expect(all.length).toBeGreaterThan(0);
+    for (const node of all) expect(node["additionalProperties"]).toBe(false);
+  });
+});
