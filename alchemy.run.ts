@@ -3,7 +3,9 @@ import * as DomainCloudflare from "@alchemy.run/domain/Cloudflare";
 import PipelineWorker from "@vf/pipeline/PipelineWorker";
 import { StubStageNotAllowed, stubsAllowedOn } from "@vf/pipeline/outbound/StubStages";
 import * as Alchemy from "alchemy";
+import * as Output from "alchemy/Output";
 import { Stage } from "alchemy/Stage";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -23,6 +25,33 @@ export default Alchemy.Stack(
       return yield* Effect.die(new StubStageNotAllowed({ stage }));
     }
     const pipeline = yield* PipelineWorker;
-    return { url: pipeline.url.as<string>(), crons: pipeline.crons };
+
+    // Worker 全体を Access で守る（workers.dev とバージョンのプレビュー URL を含む）。
+    // 許可するメールアドレスはリポジトリに置かず、配備時の環境変数で渡す。
+    const allowedEmail = yield* Config.String("ACCESS_ALLOWED_EMAIL");
+    yield* Cloudflare.Access.Application("PipelineAccess", {
+      type: "self_hosted",
+      destinations: [
+        { type: "worker", workerId: pipeline.workerId },
+        { type: "preview_worker", workerId: pipeline.workerId },
+      ],
+      policies: [{ decision: "allow", include: [{ email: allowedEmail }] }],
+    });
+
+    // ジョブのコールバックだけは Access を通さない（ジョブ単位の署名トークンで守る）。
+    // パス単位のアプリケーションは Worker 単位のものより先に評価される。
+    const callbackBypass = yield* Cloudflare.Access.Application("JobCallbackBypass", {
+      type: "self_hosted",
+      domain: pipeline.url
+        .as<string>()
+        .pipe(Output.map((url: string) => `${new URL(url).host}/jobs/callback`)),
+      policies: [{ decision: "bypass", include: ["everyone"] }],
+    });
+
+    return {
+      url: pipeline.url.as<string>(),
+      crons: pipeline.crons,
+      callbackBypassDomain: callbackBypass.domain,
+    };
   }),
 );

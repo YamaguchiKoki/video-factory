@@ -16,8 +16,7 @@
     "@vf/domain": "workspace:*",
     "@vf/genre-fx-daily": "workspace:*",
     "alchemy": "catalog:",
-    "effect": "catalog:",
-    "jose": "catalog:"
+    "effect": "catalog:"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "catalog:",

@@ -21,7 +21,6 @@
                   "@vf/*/**",
                   "!@vf/domain",
                   "!@vf/domain/**",
-                  "jose",
                   "**/adapters/**",
                   "**/apps/**",
                   "**/genres/**"
