@@ -337,6 +337,11 @@ Policy は集約の状態を読めないため、イベントに必要な値（a
 - `Published` / `Rejected` は終端で、以後どの Command も状態を変えない。`Failed` は `RetryEpisode` または `RejectEpisode` でのみ抜けられる。
 - revision 数は `review.maxRevisions` を超えない。
 
+既知の制約: alchemy の Verify は `Schema.Record`（index signature を持つ schema）を作れない値として扱う。
+`ArtifactMap` を運ぶコマンド（`RecordStageCompleted`、`SubmitForReview`、`RecordJobResult` の成功）を含む列は探索で実コードに再生されず、
+`AwaitingReview` 以降のレビューのループは探索に入らない。上の規則はコマンドごとの証明で `checked` に留まり、
+レビューのループは Review / Idempotency の Story で担保する。テストはこの種類の未検証だけを既知として許す。
+
 ### 6.4 Saga の試行と再開
 
 - Saga のキーは `{runId}#{attempt}`。`RetryEpisode` は attempt を増やし、新しい Saga run を起動する。
