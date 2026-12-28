@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { fxDaily } from "@vf/genre-fx-daily/fxDaily";
-import { planRequest } from "../src/cron.ts";
-import { manualRequest } from "../src/manualStart.ts";
+import { planRequest } from "../../src/start/cron.ts";
+import { manualRequest } from "../../src/start/manualStart.ts";
 
 const AFTER_CLOSE = new Date("2026-12-24T22:30:00Z");
 

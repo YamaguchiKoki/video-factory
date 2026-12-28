@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-28-video-factory-design.md`（§6 がこの計画の対象）
 
-> **実装後のレイアウト変更:** 実装完了後、domain パッケージを「サブドメイン/種類別フォルダ」構成（`Episode/{aggregate,commands,events,rejections,policies,sagas,views,values}/`、`Production/` → `External/`、Api は `api/`）に移した。本文のファイルパスは新構成に更新済みだが、コードブロック内の同階層相対 import（`./X.ts`）は旧構成のまま残っている。正しい import は実コードを参照すること。
+> **実装後のレイアウト変更:** 実装完了後、domain パッケージを「サブドメイン/種類別フォルダ」構成（`Episode/{aggregate,commands,events,rejections,policies,sagas,views,values}/`、`Production/` → `External/`、Api は `api/`）に移した。`apps/pipeline` も入口ごとのフォルダ（`start/`、`operator/`、`jobs/`、`outbound/`。test も同じ構成）に移した。本文のファイルパスは新構成に更新済みだが、コードブロック内の同階層相対 import（`./X.ts`）は旧構成のまま残っている。正しい import は実コードを参照すること。
 
 ---
 
@@ -3714,7 +3714,7 @@ describe("windowBefore", () => {
 });
 ```
 
-`apps/pipeline/test/cron.test.ts`:
+`apps/pipeline/test/start/cron.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import { PackId } from "@vf/domain/Episode/aggregate/Episode.id";
@@ -3814,7 +3814,7 @@ describe("packs", () => {
 });
 ```
 
-`apps/pipeline/test/manualStart.test.ts`:
+`apps/pipeline/test/start/manualStart.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import { fxDaily } from "@vf/genre-fx-daily/fxDaily";
@@ -3901,7 +3901,7 @@ describe("manualRequest", () => {
 });
 ```
 
-`apps/pipeline/test/JobSecret.test.ts`:
+`apps/pipeline/test/jobs/JobSecret.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -3936,7 +3936,7 @@ describe("JobTokenSecret", () => {
 });
 ```
 
-`apps/pipeline/test/AccessAuth.test.ts`:
+`apps/pipeline/test/operator/AccessAuth.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -4084,7 +4084,7 @@ describe("AccessConfig", () => {
 });
 ```
 
-`apps/pipeline/test/StubStages.test.ts`:
+`apps/pipeline/test/outbound/StubStages.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import { ArtifactStore, memoryArtifactStore } from "@vf/adapters/ArtifactStore";
@@ -4214,7 +4214,7 @@ export const findPack = (packId: string): GenrePack | undefined =>
   packs.find((pack) => pack.id === packId);
 ```
 
-`apps/pipeline/src/cron.ts`:
+`apps/pipeline/src/start/cron.ts`:
 ```ts
 import type { RequestEpisode } from "@vf/domain/Episode/commands/RequestEpisode.command";
 import type { GenrePack } from "@vf/domain/Pack/GenrePack";
@@ -4261,7 +4261,7 @@ export const requestPlanned = <E, R>(
   );
 ```
 
-`apps/pipeline/src/manualStart.ts`:
+`apps/pipeline/src/start/manualStart.ts`:
 ```ts
 import { runIdOf } from "@vf/domain/Episode/aggregate/Episode.id";
 import {
@@ -4335,7 +4335,7 @@ export const manualRequest = (now: Date, start: ManualStart): ManualStartResult 
 };
 ```
 
-`apps/pipeline/src/JobSecret.ts`:
+`apps/pipeline/src/jobs/JobSecret.ts`:
 ```ts
 import { MIN_SECRET_BYTES } from "@vf/adapters/JobToken";
 import * as Config from "effect/Config";
@@ -4378,7 +4378,7 @@ export const JobSecretLive = Layer.effect(
 
 注: Worker の初期化（Construction）で読んだ `Config` は、配備時にローカルの環境変数から読まれて Worker に `secret_text` として束縛され、実行時はその束縛から読まれる（`website/src/content/docs/cloudflare/security/secrets-env.mdx`）。長さの検証を `Config` に入れておくと、短い秘密鍵は配備の時点で失敗する。
 
-`apps/pipeline/src/AccessAuth.ts`:
+`apps/pipeline/src/operator/AccessAuth.ts`:
 ```ts
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -4458,7 +4458,7 @@ export const makeAccessVerifier = (options: AccessVerifierOptions) => {
 };
 ```
 
-`apps/pipeline/src/R2ArtifactStore.ts`:
+`apps/pipeline/src/outbound/R2ArtifactStore.ts`:
 ```ts
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { ArtifactStore } from "@vf/adapters/ArtifactStore";
@@ -4486,7 +4486,7 @@ export const R2ArtifactStore = Layer.effect(
 ).pipe(Layer.provide(Cloudflare.R2.ReadWriteBucketBinding));
 ```
 
-`apps/pipeline/src/StubStages.ts`:
+`apps/pipeline/src/outbound/StubStages.ts`:
 ```ts
 import { ArtifactStore } from "@vf/adapters/ArtifactStore";
 import { signJobToken } from "@vf/adapters/JobToken";
@@ -4612,9 +4612,9 @@ git commit -m "feat(pipeline): パックのレジストリ、cron と手動起�
 ### Task 12: Worker とスタック定義
 
 **Files:**
-- Create: `apps/pipeline/src/OperatorHttp.ts`, `src/JobCallback.ts`, `src/route.ts`, `src/PipelineWorker.ts`, `alchemy.run.ts`, `tsconfig.stack.json`
+- Create: `apps/pipeline/src/operator/OperatorHttp.ts`, `src/JobCallback.ts`, `src/route.ts`, `src/PipelineWorker.ts`, `alchemy.run.ts`, `tsconfig.stack.json`
 - Modify: `package.json`, `.node-version`
-- Test: `apps/pipeline/test/OperatorHttp.test.ts`, `apps/pipeline/test/JobCallback.test.ts`, `apps/pipeline/test/route.test.ts`
+- Test: `apps/pipeline/test/operator/OperatorHttp.test.ts`, `apps/pipeline/test/jobs/JobCallback.test.ts`, `apps/pipeline/test/route.test.ts`
 
 この Task は alchemy の Worker API に強く依存する。`packages/domain/skills/alchemy-domain/references/hosting.md` の `BankWorker` と「Plain HTTP and OpenAPI」の節、`website/src/content/docs/cloudflare/messaging/cron.mdx` を開いたうえで書くこと。
 
@@ -4626,7 +4626,7 @@ git commit -m "feat(pipeline): パックのレジストリ、cron と手動起�
 
 - [ ] **Step 1: 失敗するテストを書く**
 
-`apps/pipeline/test/OperatorHttp.test.ts`:
+`apps/pipeline/test/operator/OperatorHttp.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import * as OpenApi from "effect/http-api/OpenApi";
@@ -4662,7 +4662,7 @@ describe("PipelineApi", () => {
 });
 ```
 
-`apps/pipeline/test/JobCallback.test.ts`:
+`apps/pipeline/test/jobs/JobCallback.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import { signJobToken } from "@vf/adapters/JobToken";
@@ -4816,7 +4816,7 @@ Expected: FAIL（`../src/OperatorHttp.ts` が見つからない）
 
 - [ ] **Step 2: 運用 API とコールバックを実装**
 
-`apps/pipeline/src/OperatorHttp.ts`:
+`apps/pipeline/src/operator/OperatorHttp.ts`:
 ```ts
 import * as DomainHttp from "@alchemy.run/domain/Http";
 import { OperatorApi } from "@vf/domain/api/OperatorApi.api";
@@ -4923,7 +4923,7 @@ export const EpisodesLive = HttpApiBuilder.group(PipelineApi, "Episodes", (handl
 export const PipelineApiLive = Layer.mergeAll(OperatorHttp.layerFor(PipelineApi), EpisodesLive);
 ```
 
-`apps/pipeline/src/JobCallback.ts`:
+`apps/pipeline/src/jobs/JobCallback.ts`:
 ```ts
 import { verifyJobToken } from "@vf/adapters/JobToken";
 import { RunId } from "@vf/domain/Episode/aggregate/Episode.id";
@@ -5191,7 +5191,7 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as DomainCloudflare from "@alchemy.run/domain/Cloudflare";
 import PipelineWorker from "@vf/pipeline/PipelineWorker";
-import { StubStageNotAllowed, stubsAllowedOn } from "@vf/pipeline/StubStages";
+import { StubStageNotAllowed, stubsAllowedOn } from "@vf/pipeline/outbound/StubStages";
 import * as Alchemy from "alchemy";
 import { Stage } from "alchemy/Stage";
 import * as Effect from "effect/Effect";

@@ -9,7 +9,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import { JobSecret } from "./JobSecret.ts";
+import { JobSecret } from "../jobs/JobSecret.ts";
 
 /**
  * stub を配線してよい stage か。`dev`（Task 13 の配備）と、`alchemy dev` の既定 `dev_${USER}` だけ。

@@ -3,7 +3,7 @@ import { PackId } from "@vf/domain/Episode/aggregate/Episode.id";
 import type { GenrePack } from "@vf/domain/Pack/GenrePack";
 import { fxDaily } from "@vf/genre-fx-daily/fxDaily";
 import * as Effect from "effect/Effect";
-import { planRequest, requestPlanned } from "../src/cron.ts";
+import { planRequest, requestPlanned } from "../../src/start/cron.ts";
 
 const AFTER_CLOSE = new Date("2026-12-24T22:30:00Z");
 

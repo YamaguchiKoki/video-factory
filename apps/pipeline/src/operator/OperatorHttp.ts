@@ -9,7 +9,7 @@ import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as OpenApi from "effect/http-api/OpenApi";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { manualRequest } from "./manualStart.ts";
+import { manualRequest } from "../start/manualStart.ts";
 
 /**
  * 運用 API のうち、domain の Api をそのまま公開する部分。`RequestEpisode` は公開しない:

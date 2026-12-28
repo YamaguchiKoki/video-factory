@@ -3,7 +3,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
-import { AccessConfig, makeAccessVerifier } from "../src/AccessAuth.ts";
+import { AccessConfig, makeAccessVerifier } from "../../src/operator/AccessAuth.ts";
 
 const ISSUER = "https://example.cloudflareaccess.com";
 const AUD = "test-aud";

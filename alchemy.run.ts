@@ -1,7 +1,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as DomainCloudflare from "@alchemy.run/domain/Cloudflare";
 import PipelineWorker from "@vf/pipeline/PipelineWorker";
-import { StubStageNotAllowed, stubsAllowedOn } from "@vf/pipeline/StubStages";
+import { StubStageNotAllowed, stubsAllowedOn } from "@vf/pipeline/outbound/StubStages";
 import * as Alchemy from "alchemy";
 import { Stage } from "alchemy/Stage";
 import * as Effect from "effect/Effect";
