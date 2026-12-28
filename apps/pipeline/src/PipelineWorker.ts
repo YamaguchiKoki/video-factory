@@ -50,11 +50,12 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
     const hosted = Context.make(Model.Internals, yield* Model.Internals);
 
     // 30分おき: 開始すべき Episode を起動する（同じ runId は AlreadyRequested で冪等）。
-    // cron の handler は init の中で登録する。alchemy の listen は登録時の context（init が自身に
-    // provide したもの）を捕まえて各回の実行に渡すので、Model.Internals を明示しなくてよい。
-    // 一方 fetch は init が返す handler で、リクエストごとに実行される。init の context は
-    // 持ち込まれないので、in-process クライアントが要求する Model.Internals だけを `hosted` で渡す
-    // （上のコメントのとおり、init の context 全体は意図して渡さない）。
+    // cron の handler はこの init の中で登録する。alchemy の listen は登録時の context を捕まえて
+    // 各回の実行に渡すので、末尾の Effect.provide(PipelineLive) が入れた Model.Internals がそのまま
+    // 使える。一方 fetch は init の返り値で、alchemy が init を評価し終えた後、PipelineLive を
+    // provide した範囲の外で登録する（alchemy の Platform.ts で serve を呼ぶ箇所）。そのため
+    // fetch には PipelineLive のサービスが無く、in-process のクライアントが要求する
+    // Model.Internals だけを `hosted` で渡す（init の context 全体は、上のとおり意図して渡さない）。
     yield* Cloudflare.Workers.cron("*/30 * * * *", (controller) =>
       Effect.gen(function* () {
         const client = yield* OperatorApi.clientInProcess;

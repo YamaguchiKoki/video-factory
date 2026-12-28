@@ -8,8 +8,9 @@ export type Window = typeof Window.Type;
 /**
  * 成果物の名前から R2 キーへの対応。名前は run 内で一意にする。
  *
- * 命名規則（暫定。spec §4.3）: 名前は `"<stage>.<name>"`、キーは `runs/{runId}/<stage>/<name>.json`
- * （例: `collect.items` → `runs/fx-daily:2026-12-24/collect/items.json`）。サブプロジェクト1の stub が
+ * 命名規則（暫定。spec §4.3）: 名前は `"<prefix>.<name>"`、キーは `runs/{runId}/<prefix>/<name>.json`
+ * （例: `collect.items` → `runs/fx-daily:2026-12-24/collect/items.json`）。`<prefix>` はステージを表す
+ * 短い名前で、Stage の値とは限らない（ResolveVisuals は `visuals`）。サブプロジェクト1の stub が
  * この規則で書き、サブプロジェクト2〜4のアダプタも従う。キーにはまだ Episode の試行（attempt）を
  * 含めないので、再開は同じキーを上書きする。domain はキーを解釈せず、対応をそのまま運ぶだけ。
  */

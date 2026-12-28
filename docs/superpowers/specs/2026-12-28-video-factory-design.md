@@ -171,12 +171,13 @@ GenrePack {
 
 ### 4.3 成果物（R2: `runs/{runId}/`）
 
-**命名規則（暫定）**: `ArtifactMap` の名前は `"<stage>.<name>"`（例: `collect.items`、`script.r1`）とし、
-R2 キーは `runs/{runId}/<stage>/<name>.json` にする（例: `runs/fx-daily:2026-12-24/collect/items.json`）。
+**命名規則（暫定）**: `ArtifactMap` の名前は `"<prefix>.<name>"`（例: `collect.items`、`script.r1`）とし、
+R2 キーは `runs/{runId}/<prefix>/<name>.json` にする（例: `runs/fx-daily:2026-12-24/collect/items.json`）。
+`<prefix>` はステージを表す短い名前で、`Stage` の値とは限らない（ResolveVisuals は `visuals`）。
 サブプロジェクト1の stub（`apps/pipeline/src/StubStages.ts`）がこの規則で書く。サブプロジェクト2〜4の本物の
 アダプタもこの規則に従う。キーにはまだ Episode の試行（`attempt`）を含めないので、再開（`RetryEpisode`）は
-同じキーを上書きする。試行ごとに残す必要が出たら、そのとき規則を改める。下表のファイル名は `<name>` にあたる
-（`.json` 以外の成果物は、その拡張子を使う）。
+同じキーを上書きする。試行ごとに残す必要が出たら、そのとき規則を改める。下表は本物のアダプタが作る成果物で、
+stub のプレースホルダの名前（`script.r1`、`visuals.resolved`、`publish.result` など）とは一致しない。
 
 | ステージ | 成果物 | 内容 |
 |---|---|---|

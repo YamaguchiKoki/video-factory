@@ -139,7 +139,7 @@ apps/pipeline/                       @vf/pipeline
   src/JobCallback.ts                 /jobs/callback の処理
   src/route.ts                       リクエストの行き先の判断
   src/PipelineWorker.ts              Worker
-  test/AccessAuth.test.ts / cron.test.ts / manualStart.test.ts / JobSecret.test.ts
+  test/packs.test.ts / AccessAuth.test.ts / cron.test.ts / manualStart.test.ts / JobSecret.test.ts
   test/StubStages.test.ts / OperatorHttp.test.ts / JobCallback.test.ts / route.test.ts
 ```
 
@@ -509,8 +509,9 @@ export type Window = typeof Window.Type;
 /**
  * 成果物の名前から R2 キーへの対応。名前は run 内で一意にする。
  *
- * 命名規則（暫定。spec §4.3）: 名前は `"<stage>.<name>"`、キーは `runs/{runId}/<stage>/<name>.json`
- * （例: `collect.items` → `runs/fx-daily:2026-12-24/collect/items.json`）。サブプロジェクト1の stub が
+ * 命名規則（暫定。spec §4.3）: 名前は `"<prefix>.<name>"`、キーは `runs/{runId}/<prefix>/<name>.json`
+ * （例: `collect.items` → `runs/fx-daily:2026-12-24/collect/items.json`）。`<prefix>` はステージを表す
+ * 短い名前で、Stage の値とは限らない（ResolveVisuals は `visuals`）。サブプロジェクト1の stub が
  * この規則で書き、サブプロジェクト2〜4のアダプタも従う。キーにはまだ Episode の試行（attempt）を
  * 含めないので、再開は同じキーを上書きする。domain はキーを解釈せず、対応をそのまま運ぶだけ。
  */
@@ -4091,12 +4092,13 @@ import { Channel } from "@vf/domain/Production/Channel.external";
 import { Newsroom } from "@vf/domain/Production/Newsroom.external";
 import { Studio } from "@vf/domain/Production/Studio.external";
 import { RuntimeContext } from "alchemy/RuntimeContext";
+import { isUserFacing } from "alchemy/UserFacingError";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
 import { JobSecret } from "../src/JobSecret.ts";
-import { StubStages, stubsAllowedOn } from "../src/StubStages.ts";
+import { StubStageNotAllowed, StubStages, stubsAllowedOn } from "../src/StubStages.ts";
 
 const SECRET = "test-secret-0123456789abcdefghijklmnop";
 const args = {
@@ -4156,6 +4158,12 @@ describe("stubsAllowedOn", () => {
   it.each(["prod", "live_alice", "development", "staging"])("%s では stub を許さない", (stage) => {
     expect(stubsAllowedOn(stage)).toBe(false);
   });
+});
+
+it("dev 以外への配備を止めるエラーは、alchemy の CLI が1行で表示する", () => {
+  const error = new StubStageNotAllowed({ stage: "prod" });
+  expect(isUserFacing(error)).toBe(true);
+  expect(error.message).toContain('stage "prod"');
 });
 ```
 
@@ -4484,6 +4492,8 @@ import type { RunId } from "@vf/domain/Episode/Episode.id";
 import { Channel } from "@vf/domain/Production/Channel.external";
 import { Newsroom } from "@vf/domain/Production/Newsroom.external";
 import { Studio } from "@vf/domain/Production/Studio.external";
+import { UserFacingError } from "alchemy/UserFacingError";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
@@ -4495,6 +4505,19 @@ import { JobSecret } from "./JobSecret.ts";
  */
 export const stubsAllowedOn = (stage: string): boolean =>
   stage === "dev" || stage.startsWith("dev_");
+
+/** stub のまま dev 以外へ配備しようとした。alchemy の CLI は `message` を1行のエラーとして表示する。 */
+export class StubStageNotAllowed extends Data.TaggedError("StubStageNotAllowed")<{
+  readonly stage: string;
+}> {
+  readonly [UserFacingError] = true;
+  override get message(): string {
+    return (
+      `stage "${this.stage}" への配備は止めている: pipeline はまだ stub のステージを配線している。` +
+      "dev（--stage dev、または alchemy dev の既定 dev_${USER}）だけに配備できる。"
+    );
+  }
+}
 
 /** コールバック用トークンの有効期間（秒）。 */
 const CALLBACK_TOKEN_TTL_SECONDS = 2 * 60 * 60;
@@ -4573,7 +4596,7 @@ export const StubStages = Layer.mergeAll(StubNewsroom, StubStudio, StubChannel);
 - [ ] **Step 5: テストが通ることを確認**
 
 Run: `pnpm --filter @vf/domain test && pnpm --filter @vf/pipeline test && pnpm --filter @vf/pipeline typecheck`
-Expected: PASS（pipeline は packs 2件、cron 5件、manualStart 8件、JobSecret 3件、AccessAuth 9件、StubStages 8件）
+Expected: PASS（pipeline は packs 2件、cron 5件、manualStart 8件、JobSecret 3件、AccessAuth 9件、StubStages 9件）
 
 - [ ] **Step 6: コミット**
 
@@ -5080,11 +5103,12 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
     const hosted = Context.make(Model.Internals, yield* Model.Internals);
 
     // 30分おき: 開始すべき Episode を起動する（同じ runId は AlreadyRequested で冪等）。
-    // cron の handler は init の中で登録する。alchemy の listen は登録時の context（init が自身に
-    // provide したもの）を捕まえて各回の実行に渡すので、Model.Internals を明示しなくてよい。
-    // 一方 fetch は init が返す handler で、リクエストごとに実行される。init の context は
-    // 持ち込まれないので、in-process クライアントが要求する Model.Internals だけを `hosted` で渡す
-    // （上のコメントのとおり、init の context 全体は意図して渡さない）。
+    // cron の handler はこの init の中で登録する。alchemy の listen は登録時の context を捕まえて
+    // 各回の実行に渡すので、末尾の Effect.provide(PipelineLive) が入れた Model.Internals がそのまま
+    // 使える。一方 fetch は init の返り値で、alchemy が init を評価し終えた後、PipelineLive を
+    // provide した範囲の外で登録する（alchemy の Platform.ts で serve を呼ぶ箇所）。そのため
+    // fetch には PipelineLive のサービスが無く、in-process のクライアントが要求する
+    // Model.Internals だけを `hosted` で渡す（init の context 全体は、上のとおり意図して渡さない）。
     yield* Cloudflare.Workers.cron("*/30 * * * *", (controller) =>
       Effect.gen(function* () {
         const client = yield* OperatorApi.clientInProcess;
@@ -5165,7 +5189,7 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as DomainCloudflare from "@alchemy.run/domain/Cloudflare";
 import PipelineWorker from "@vf/pipeline/PipelineWorker";
-import { stubsAllowedOn } from "@vf/pipeline/StubStages";
+import { StubStageNotAllowed, stubsAllowedOn } from "@vf/pipeline/StubStages";
 import * as Alchemy from "alchemy";
 import { Stage } from "alchemy/Stage";
 import * as Effect from "effect/Effect";
@@ -5184,12 +5208,7 @@ export default Alchemy.Stack(
     // destroy はスタックのプログラムを実行しないので、この検査に止められない。
     const stage = yield* Stage;
     if (!stubsAllowedOn(stage)) {
-      return yield* Effect.die(
-        new Error(
-          `stage "${stage}" への配備は止めている: pipeline はまだ stub のステージを配線している。` +
-            `dev（--stage dev、または alchemy dev の既定 dev_\${USER}）だけに配備できる。`,
-        ),
-      );
+      return yield* Effect.die(new StubStageNotAllowed({ stage }));
     }
     const pipeline = yield* PipelineWorker;
     return { url: pipeline.url.as<string>(), crons: pipeline.crons };
