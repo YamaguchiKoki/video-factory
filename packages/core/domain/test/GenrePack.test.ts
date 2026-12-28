@@ -19,6 +19,21 @@ const valid = {
     publishGate: false,
     render: { deadlineMinutes: 60, maxAttempts: 2 },
   },
+  subjects: ["USD", "JPY"],
+  sources: [
+    { kind: "rss", name: "Example", role: "news", options: { urls: ["https://example.com/feed"] } },
+  ],
+  signals: [],
+  visuals: { scenes: ["headline-card"], cues: ["event-marker"] },
+  fallbackVisual: "headline-card",
+  scoring: { newsWeight: 0.7, signalWeight: 0, recencyWeight: 0.3, maxPerSubject: 2 },
+  persona: {
+    name: "ナレーター",
+    tone: "落ち着いた",
+    phasePrompts: { premise: "前提", detail: "詳細", deepDive: "深掘り" },
+    glossary: [{ term: "FOMC", reading: "エフオーエムシー" }],
+  },
+  script: { maxUtteranceChars: 80, maxLintRetries: 2, minVerbatimChars: 20 },
 };
 
 describe("GenrePack", () => {
@@ -51,5 +66,15 @@ describe("GenrePack", () => {
         schedule: { ...valid.schedule, timeZone: "America/Nowhere" },
       }),
     ).toThrow();
+  });
+
+  it("ソースの role は news か context だけ", () => {
+    const pack = { ...valid, sources: [{ ...valid.sources[0], role: "other" }] };
+    expect(() => Schema.decodeUnknownSync(GenrePack)(pack)).toThrow();
+  });
+
+  it("fallbackVisual は scenes に含まれていなければならない", () => {
+    const pack = { ...valid, fallbackVisual: "price-chart" };
+    expect(() => Schema.decodeUnknownSync(GenrePack)(pack)).toThrow();
   });
 });
