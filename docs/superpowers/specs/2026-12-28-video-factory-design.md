@@ -30,7 +30,7 @@
 ### 1.3 非スコープ
 
 - 対話形式（複数話者）
-- 単語単位の音声・映像同期（同期粒度は発話の開始。§4.3）
+- 単語単位の音声・映像同期（同期粒度は発話の開始。§4.4）
 - FX 以外のジャンルパックの実装（構造上の対応のみ）
 
 ## 2. 技術スタック
@@ -40,7 +40,7 @@
 | ドメインモデル〜IaC | alchemy v2（Effect） | `v2.0.0-beta.88` 時点。バージョン固定し、破壊的変更への追従コストを前提とする |
 | 実行基盤 | Cloudflare（Workers Paid） | Workers、Durable Objects（Domain/Saga）、R2、Containers、Cron Triggers、Static Assets |
 | LLM | Claude API（Anthropic 直接） | 台本本文は上位モデル、候補生成・分類は軽量モデル。モデル名・価格は実装時に公式ドキュメントで確認 |
-| TTS | Google Cloud Text-to-Speech（Chirp 3 HD、ja-JP） | 想定使用量は月約15万字で無料枠（月100万字）内。料金は実装前に公式ページで再確認 |
+| TTS | Google Cloud Text-to-Speech（Chirp 3 HD、ja-JP） | 想定使用量は月約15万字で無料枠（月100万字）内。無料枠が無い最悪ケースでも 15万字 × $30/100万字 ≒ 月 $4.5。料金は実装前に公式ページで再確認 |
 | レンダラ | Remotion（Cloudflare Containers 上） | Renderer ポートの1実装。Cloudflare 外の実装への差し替えを許容する |
 | パッケージ管理 | pnpm（monorepo） | |
 | Lint / Format | oxlint / oxfmt | |
@@ -81,6 +81,12 @@ ProduceEpisode Saga
 長時間ジョブ（Render、コンテナ上の ResolveVisuals）は、Activity がジョブを起動して即座に返り、
 Saga はジョブからの完了 signal を `DurableDeferred` で待つ。20〜40分の処理を1つの Activity でブロックしない。
 
+- 完了 signal の値は `Succeeded(artifactKeys) | Failed(reason, transient)` で、失敗も signal で返す。
+- 各ジョブには期限（Render は既定60分）を設け、期限切れは一時的失敗として扱い、ジョブを再起動する（上限あり）。
+- コンテナから pipeline へのコールバックは、ジョブ起動時に発行する **ジョブ単位の署名トークン**
+  （runId・ジョブ名・試行番号・有効期限を HMAC 署名）で認証する。pipeline は署名と試行番号を検証し、
+  古い試行からの遅れたコールバックは無視する。
+
 ### 3.3 ポート（ExternalSystem）一覧
 
 | ポート | 責務 | 初期実装 |
@@ -117,7 +123,7 @@ Containers の上限（2026-12 時点）: 定義済み最大 `standard-4`（4 vC
 GenrePack {
   id: "fx-daily",
   locale: "ja-JP",
-  schedule: "0 22 * * 1-5",                 // UTC（JST 07:00、平日）
+  schedule: { anchor: "ny-close", startAfter: "30m", sessions: "mon-fri@America/New_York" },
   window: { anchor: "ny-close", lookback: "24h" },
   topicCount: 3,
   sources: [
@@ -130,10 +136,20 @@ GenrePack {
   fallbackVisual: "headline-card",
   scoring: { newsWeight, signalWeight, recencyWeight, diversity },
   persona: { name, tone, glossary, phasePrompts: { premise, detail, deepDive } },
-  review: { gate: true, timeout: "3h", onTimeout: "reject" },
-  publish: { youtube: { channel, privacy, publishAt: "07:30 JST" }, thumbnailStyle, descriptionTemplate },
+  review: { gate: true, timeout: "2h", onTimeout: "reject", maxRevisions: 3 },
+  publish: { youtube: { channel, privacy, publishAt: "08:30 Asia/Tokyo", lateMargin: "10m" }, thumbnailStyle, descriptionTemplate },
 }
 ```
+
+**スケジュールの解釈**
+
+- NY クローズ（17:00 America/New_York）は UTC で冬 22:00・夏 21:00 と変わるため、固定 UTC の cron は使わない。
+  Cron Trigger は UTC 21:00〜23:00 の間を30分おきに起動し、「直近の NY クローズ + `startAfter` を過ぎていて、
+  その取引日の Episode が未作成」のときだけ `RequestEpisode` を送る。
+- `runId = {packId}:{取引日（NY 時間）}`。同じ取引日の Episode は1つだけ作られる（Cron の重複起動に対して冪等）。
+- 対象は NY の月〜金セッション。JST では火〜土の朝に実行される。
+- 想定タイムライン（冬時間）: 07:30 JST 開始 → Collect〜Script 約10分 → レビュー最大2時間 → Voice〜Render 約45分。
+- 公開予約時刻 = max(`publishAt`, 完成時刻 + `lateMargin`)。予定より遅れた場合も公開はするが、Notifier で遅延を通知する。
 
 - 実行時の引数で `window` を上書きできる（パックの値は既定値）。
 - `review.onTimeout` の既定は `reject`（誤情報の自動公開を防ぐ）。`approve` も設定できる。
@@ -152,7 +168,7 @@ GenrePack {
 | Collect | `items.json`、`signals.json`、`context.json` | 記事（id、ソース、URL、日時、本文、言語）とソース別取得状況 / シグナル（id、種別、対象、時刻、強度、payload） / context 資料の参照 |
 | Select | `topics.json` | 3トピック（参照記事 id・シグナル id、対象、時間範囲、切り口、スコア内訳） |
 | Script | `script.json`、`short-script.json`、`lint.json` | §4.4 / ScriptLint 結果 |
-| Voice | `narration.wav`、`narration.json`（本編・ショート別） | 発話 id ごとの開始位置・長さ（ms） |
+| Voice | `narration.json`（本編・ショート別）、発話ごとの音声 `tts/{hash}.wav` | 発話 id ごとの音声キー・開始位置・長さ（ms） |
 | ResolveVisuals | `visuals.json` | scene・cue ごとの解決済みデータ、フォールバック記録 |
 | Render | `long.mp4`、`short.mp4` | |
 | Package | `metadata.json`、`thumbnail.png` | |
@@ -223,13 +239,16 @@ Cue    = パックで有効なキュー種別の判別共用体
 
 - 管理 UI（`apps/pipeline` の Static Assets）でトピック・台本・lint 結果を表示する。
 - 操作: **承認** / **差し戻し**（コメント付き。同じ Saga 内で Script のみ再実行、Collect・Select の結果は再利用） / **却下**。
+- 差し戻しのループは revision 番号付きで実装する（§6.4）。`review.maxRevisions` を超えた差し戻しは却下扱い。
 - `review.timeout` 経過時は `review.onTimeout` に従う（既定 `reject`）。
 - ゲート無効時は即時に承認扱いで進む。
 
 ### 5.5 Voice
 
-- `Narrator` は発話列から発話ごとの音声と長さを返す。結合とフェーズ境界の無音挿入はコア側で行う。
-- 読み替え（`EURUSD` → 「ユーロドル」、`FOMC` など）はパックの glossary で行う。
+- `Narrator` は発話列から発話ごとの音声と長さを返す。**Worker 上で1本の WAV に結合はしない**（14分の WAV はメモリ上限に近い）。
+  コア側でフェーズ境界の無音を含めた開始位置を計算して `narration.json` に記録し、renderer が発話ごとの音声を開始位置に配置する。
+- 読み替え（`EURUSD` → 「ユーロドル」、`FOMC` など）はパックの glossary で行う。Chirp 3 HD での読み指定の方法（SSML・カスタム発音の対応範囲）は実装時に確認し、
+  非対応ならテキスト側の置換で対応する。
 - 発話単位キャッシュ: キー = hash(text, reading, voice, params)。R2 に保存し、差し戻し時は変更された発話のみ再合成する。
 
 ### 5.6 ResolveVisuals
@@ -258,8 +277,57 @@ Cue    = パックで有効なキュー種別の判別共用体
 - YouTube Data API で本編・ショートを予約投稿する。
 - videoId を Episode 集約に記録し、同一 runId での二重アップロードを防ぐ（冪等）。
 - アップロード後の失敗に対する補償は「非公開に戻す」。
+- 固定コメントは API で固定できない可能性がある（spike 5）。できない場合は、コメントの投稿のみ自動で行い、固定は手動とする。
+- 未監査の API プロジェクトからのアップロードが非公開に制限される場合（spike 5）、監査が通るまでは PublishGate を有効にし、公開操作は手動で行う。
 
-## 6. リポジトリ構成
+## 6. コア骨格（サブプロジェクト1の詳細）
+
+### 6.1 Episode 集約の状態
+
+```
+Requested → Collecting → Selecting → Scripting → AwaitingReview ─┬→ Voicing → ResolvingVisuals → Rendering
+                                        ▲                         │     → Packaging → AwaitingPublish → Publishing → Published
+                                        └── RevisionRequested ────┘
+終端: Published / Rejected / Failed(stage, reason)   ※ Failed のみ RetryEpisode で再開できる
+```
+
+### 6.2 Command / Event / Rejection
+
+| Command | 主な入力 | Event | Rejection |
+|---|---|---|---|
+| `RequestEpisode` | packId、window、trigger（cron / manual） | `EpisodeRequested` | `AlreadyRequested` |
+| `RecordStageCompleted` | stage、成果物キー、警告 | `StageCompleted` | `UnexpectedStage` |
+| `SubmitForReview` | revision、lint 要約 | `ScriptSubmittedForReview` | `UnexpectedStage` |
+| `ApproveScript` | revision、by | `ScriptApproved` | `NotAwaitingReview`、`StaleRevision` |
+| `RequestRevision` | revision、comment、by | `RevisionRequested` | `NotAwaitingReview`、`StaleRevision`、`RevisionLimitReached` |
+| `RejectEpisode` | reason、by（人 / タイムアウト） | `EpisodeRejected` | `AlreadyTerminal` |
+| `ApprovePublish` | by | `PublishApproved` | `NotAwaitingPublish` |
+| `RecordPublished` | videoIds、予約時刻 | `EpisodePublished` | `AlreadyPublished` |
+| `MarkFailed` | stage、reason | `EpisodeFailed` | `AlreadyTerminal` |
+| `RetryEpisode` | fromStage?（省略時は失敗したステージ） | `EpisodeRetried`（attempt + 1） | `NotFailed` |
+
+### 6.3 不変条件（`Verify.model` で検証）
+
+- 公開は1 Episode につき最大1回（`EpisodePublished` は高々1件）。
+- 承認・差し戻しは現在の revision に対してのみ有効。
+- `Published` / `Rejected` は終端で、以後どの Command も状態を変えない。`Failed` は `RetryEpisode` でのみ抜けられる。
+- revision 数は `review.maxRevisions` を超えない。
+
+### 6.4 Saga の試行と再開
+
+- Saga のキーは `{runId}#{attempt}`。`RetryEpisode` は attempt を増やし、新しい Saga run を起動する。
+- 新しい run の各ステージは、まず Episode に `StageCompleted` が記録されているかを確認し、記録済み（かつ `fromStage` より前）なら成果物キーを再利用してスキップする。
+- Script とレビューのループでは、Activity 名と Deferred 名に revision 番号を付ける（`script#1`、`review#1`、`script#2` …）。
+  これにより、完了済み Activity の結果を返すだけになってしまう問題を避け、同じ Saga run 内で再生成できる。
+- 長時間ジョブの Deferred も試行番号付き（`render#{n}`）とし、古い試行の signal を受け付けない。
+
+### 6.5 ジャンルパックの読み込み
+
+- ジャンルパックは `apps/pipeline` が静的に import し、`packId` をキーにしたレジストリに登録する（実行時の動的ロードはしない）。
+- マニフェストはスキーマで検証し、テストで全パックを検証する。マニフェストが参照するプラグインの Layer が揃っていない場合は型エラーにする。
+- パックに有効なビジュアル種別から、台本スキーマ（判別共用体）をパックごとに生成する。
+
+## 7. リポジトリ構成
 
 ```
 apps/                         デプロイ単位（組み立てのみ。ロジックを持たない）
@@ -287,22 +355,22 @@ alchemy.run.ts                スタック定義（stage: dev / prod）
 **依存の向き**: `apps → genres → plugins → core/domain`、`apps → core/adapters → core/domain`。
 `core/domain` は他のどのパッケージにも依存しない。パッケージの依存宣言と oxlint の import 制限で機械的に強制する。
 
-## 7. エラー処理
+## 8. エラー処理
 
 - ポートごとに型付きエラーを宣言し、**一時的失敗**（レート制限、5xx、タイムアウト）と **恒久的失敗**（認証、スキーマ違反、残高・クレジット不足）を区別する。リトライは一時的失敗のみ、Activity 単位で上限を設ける。
 - 外部サービスの課金・クレジット切れが別種のエラー（例: TypeError）として表面化する既知の事例があるため、アダプタでエラーを分類し恒久的失敗として扱う。
 - **劣化して続行**: 一部ソースの失敗、ビジュアル解決失敗（フォールバック）、ScriptLint 警告。いずれも記録する。
-- それ以外の失敗は Episode を `Failed(stage, reason)` にし、Notifier で通知する。成果物が残るため、該当ステージから再開できる。
+- それ以外の失敗は Episode を `Failed(stage, reason)` にし、Notifier で通知する。成果物が残るため、`RetryEpisode` で該当ステージから再開できる（§6.4）。
 
-## 8. ローカル開発
+## 9. ローカル開発
 
-- `apps/renderer` で Remotion Studio を起動し、`fixtures/` の成果物一式（`script.json`、`narration.json`、`narration.wav`、`visuals.json`）を読み込む。
+- `apps/renderer` で Remotion Studio を起動し、`fixtures/` の成果物一式（`script.json`、`narration.json`、発話音声、`visuals.json`）を読み込む。
 - 実 run の成果物を R2 から `fixtures/` に取得するコマンドを用意する。
 - タイムライン構築は純粋関数のため、Studio の表示と本番レンダリングは一致する。
 - ビジュアル種別ごとに単体コンポジションを用意し、部品単独で調整できるようにする。
 - 市場データ・TTS はキャッシュ経由で、ネットワークなしで再描画できる。
 
-## 9. テスト
+## 10. テスト
 
 | 層 | 対象 | 方法 |
 |---|---|---|
@@ -312,7 +380,7 @@ alchemy.run.ts                スタック定義（stage: dev / prod）
 | ビジュアル | 種別ごとのコンポジション | Remotion Studio で目視、必要に応じ静止フレームのスナップショット |
 | 実環境 | dev stage で1日分の run | 手動 E2E（spike 確認を兼ねる） |
 
-## 10. 事前検証（spike）
+## 11. 事前検証（spike）
 
 実装計画の最初に行う。結果により該当箇所の設計を更新する。
 
@@ -320,13 +388,19 @@ alchemy.run.ts                スタック定義（stage: dev / prod）
 2. **`dukascopy-node` の workerd 動作**: 動作すれば `/resolve` を `apps/pipeline` に移す。
 3. **investingLive RSS の取得条件**: ルートの `/feed` は 403。カテゴリ別フィード（`/feed/news/` 等）と UA の条件を確認する。
 4. **alchemy v2 beta の組み合わせ**: Domain（集約 + Saga + DurableDeferred）、Containers、R2、Cron を1スタックで動かせること。
+5. **YouTube Data API の制約**: 未監査プロジェクトからのアップロードの公開範囲制限と監査手続き、API でのコメント固定の可否、カスタムサムネイルの要件（チャンネルの確認状態）を公式ドキュメントで確認する。
 
-## 11. サブプロジェクト分割
+### 11.1 未決事項（ユーザー確認）
 
-本 spec は全体アーキテクチャと各境界の契約を確定する。実装は以下の順で、それぞれ spec → 計画 → 実装を回す。
+- 3ソース（investingLive、ZeroHedge、FX Wave）の利用規約上、要約・解説動画への利用が許容されるか。robots.txt は確認済み（FX Wave の一覧ページは許可範囲）だが、規約本文は未確認。
 
-1. **コア骨格**: monorepo、`core/domain`（Episode、Saga、ポート、スキーマ）、成果物ストア、レビューゲート、ジャンルパック読み込み、spike 4
+## 12. サブプロジェクト分割
+
+本 spec は全体アーキテクチャ・各境界の契約と、サブプロジェクト1（コア骨格、§6）の詳細を確定する。
+サブプロジェクト1は本 spec から直接実装計画を作る。2以降は、それぞれ spec → 計画 → 実装を回す。
+
+1. **コア骨格**（本 spec §6）: monorepo、`core/domain`（Episode、Saga、ポート、スキーマ）、成果物ストア、レビューゲート、ジャンルパック読み込み、spike 4
 2. **コンテンツ**: Collect → Select → Script（`source-*`、`signal-fx-price-move`、ScriptLint、Writer アダプタ）、spike 3
 3. **音声**: Narrator アダプタ、キャッシュ、タイミング確定
 4. **映像**: ResolveVisuals、`visual-*`、タイムライン構築、`apps/renderer`、ショート、spike 1・2
-5. **配信**: Package（メタデータ、サムネイル）、Publisher、PublishGate、Notifier
+5. **配信**: Package（メタデータ、サムネイル）、Publisher、PublishGate、Notifier、spike 5
