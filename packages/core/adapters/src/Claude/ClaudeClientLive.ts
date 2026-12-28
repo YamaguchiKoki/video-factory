@@ -58,6 +58,7 @@ export const toContentBlock = (part: ClaudePart) =>
           data: part.base64,
         },
         title: part.title,
+        ...(part.cache ? { cache_control: { type: "ephemeral" as const } } : {}),
       };
 
 /** リクエストを SDK の引数にする。`betas` / `fallbacks` は fallback が true のときだけ付ける。 */

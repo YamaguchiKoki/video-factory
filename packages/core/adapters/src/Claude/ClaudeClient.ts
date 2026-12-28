@@ -4,7 +4,13 @@ import type * as Effect from "effect/Effect";
 
 export type ClaudePart =
   | { readonly type: "text"; readonly text: string }
-  | { readonly type: "pdf"; readonly base64: string; readonly title: string };
+  | {
+      readonly type: "pdf";
+      readonly base64: string;
+      readonly title: string;
+      /** true なら、この PDF までを prompt caching の区切り（cache_control）にする。 */
+      readonly cache?: boolean;
+    };
 
 export interface ClaudeRequest {
   readonly model: string;

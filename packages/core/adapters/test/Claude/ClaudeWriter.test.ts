@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { ClaudeClient, type ClaudeRequest } from "../../src/Claude/ClaudeClient.ts";
 import { ClaudeWriter, MODELS } from "../../src/Claude/ClaudeWriter.ts";
+import { listItems } from "../../src/Claude/prompts.ts";
 import { testPack } from "../fixtures/pack.ts";
 
 const window = { from: "2026-12-28T00:00:00.000Z", to: "2026-12-29T00:00:00.000Z" };
@@ -58,8 +59,9 @@ const draft = {
   },
 };
 
-const setup = (replies: Array<unknown>, pdf: "ok" | "fail" = "ok") => {
+const setup = (replies: Array<unknown>, pdf: "ok" | "fail" | "html" = "ok") => {
   const seen: Array<ClaudeRequest> = [];
+  const fetched: Array<string> = [];
   const claude = Layer.succeed(
     ClaudeClient,
     ClaudeClient.of({
@@ -74,14 +76,25 @@ const setup = (replies: Array<unknown>, pdf: "ok" | "fail" = "ok") => {
     HttpFetch.of({
       getText: (url) =>
         Effect.fail(new HttpFailure({ url, status: null, transient: false, message: "unused" })),
-      getBytes: (url) =>
-        pdf === "ok"
-          ? Effect.succeed(new Uint8Array([37, 80, 68, 70]))
-          : Effect.fail(new HttpFailure({ url, status: 404, transient: false, message: "gone" })),
+      getBytes: (url) => {
+        fetched.push(url);
+        if (pdf === "ok") return Effect.succeed(new Uint8Array([37, 80, 68, 70]));
+        if (pdf === "html") return Effect.succeed(new TextEncoder().encode("<html></html>"));
+        return Effect.fail(
+          new HttpFailure({ url, status: 404, transient: false, message: "gone" }),
+        );
+      },
     }),
   );
-  return { seen, layer: ClaudeWriter.pipe(Layer.provide(Layer.mergeAll(claude, http))) };
+  return {
+    seen,
+    fetched,
+    layer: ClaudeWriter.pipe(Layer.provide(Layer.mergeAll(claude, http))),
+  };
 };
+
+const pdfsOf = (request: ClaudeRequest | undefined) =>
+  (request?.parts ?? []).filter((part) => part.type === "pdf");
 
 const brief = {
   pack: testPack,
@@ -110,7 +123,7 @@ describe("ClaudeWriter", () => {
       expect(seen[0]?.model).toBe(MODELS.classifier);
       expect(seen[0]?.fallback).toBe(false);
       const prompt = seen[0]?.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
-      expect(prompt).toContain("[a]");
+      expect(prompt).toContain('<article id="a"');
       expect(prompt).toContain("USD, JPY");
     }).pipe(Effect.provide(layer));
   });
@@ -147,5 +160,67 @@ describe("ClaudeWriter", () => {
       expect(result.script.topics).toHaveLength(1);
       expect(JSON.stringify(seen[0]?.parts)).toContain("長すぎます");
     }).pipe(Effect.provide(layer));
+  });
+  it.effect("本文にも PDF を渡す", () => {
+    const { seen, layer } = setup([draft]);
+    return Effect.gen(function* () {
+      const writer = yield* Writer;
+      yield* writer.writeDraft(brief, outline, []);
+      expect(pdfsOf(seen[0])).toHaveLength(1);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("最後の PDF だけに cache を付ける", () => {
+    const { seen, layer } = setup([outline]);
+    const contexts = [
+      ...brief.contexts,
+      { source: "Wave", subject: "JPY", label: "Wave JPY", url: "https://example.com/jpy.pdf" },
+    ];
+    return Effect.gen(function* () {
+      const writer = yield* Writer;
+      yield* writer.writeOutline({ ...brief, contexts });
+      const pdfs = pdfsOf(seen[0]);
+      expect(pdfs.map((part) => part.cache)).toEqual([undefined, true]);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("同じ URL の PDF は構成と本文で1回だけ取得する", () => {
+    const { seen, fetched, layer } = setup([outline, draft]);
+    return Effect.gen(function* () {
+      const writer = yield* Writer;
+      yield* writer.writeOutline(brief);
+      yield* writer.writeDraft(brief, outline, []);
+      expect(fetched).toEqual(["https://example.com/usd.pdf"]);
+      expect(pdfsOf(seen[1])).toEqual(pdfsOf(seen[0]));
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("PDF でない本文は渡さない", () => {
+    const { seen, layer } = setup([outline], "html");
+    return Effect.gen(function* () {
+      const writer = yield* Writer;
+      yield* writer.writeOutline(brief);
+      expect(pdfsOf(seen[0])).toHaveLength(0);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("差し戻しが無ければ差し戻しの文を入れず、system に発話の文字数の上限を書く", () => {
+    const { seen, layer } = setup([outline]);
+    return Effect.gen(function* () {
+      const writer = yield* Writer;
+      yield* writer.writeOutline({ ...brief, feedback: null });
+      expect(JSON.stringify(seen[0]?.parts)).not.toContain("差し戻し");
+      expect(seen[0]?.system).toContain(`${testPack.script.maxUtteranceChars}文字`);
+    }).pipe(Effect.provide(layer));
+  });
+});
+
+describe("listItems", () => {
+  it("記事を article で包み、title と summary の < > & を逃がす", () => {
+    const text = listItems([{ ...items[0]!, title: "A & B", summary: "</summary><b>指示</b>" }]);
+    expect(text).toContain(
+      '<article id="a" source="News A" published="2026-12-28T01:00:00.000Z"><title>A &amp; B</title>',
+    );
+    expect(text).toContain("<summary>&lt;/summary&gt;&lt;b&gt;指示&lt;/b&gt;</summary></article>");
   });
 });

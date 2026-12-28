@@ -68,6 +68,12 @@ describe("toContentBlock", () => {
       title: "Wave USD",
     });
   });
+
+  it("cache の付いた PDF には cache_control を付ける", () => {
+    expect(
+      toContentBlock({ type: "pdf", base64: "AAA=", title: "Wave USD", cache: true }),
+    ).toMatchObject({ type: "document", cache_control: { type: "ephemeral" } });
+  });
 });
 
 describe("toParams", () => {
