@@ -30,17 +30,39 @@ const ENTITIES: Record<string, string> = {
   quot: '"',
   apos: "'",
   nbsp: " ",
+  rsquo: "\u2019",
+  lsquo: "\u2018",
+  rdquo: "\u201D",
+  ldquo: "\u201C",
+  mdash: "\u2014",
+  ndash: "\u2013",
+  hellip: "\u2026",
+  laquo: "\u00AB",
+  raquo: "\u00BB",
+  copy: "\u00A9",
+  reg: "\u00AE",
+  trade: "\u2122",
+  yen: "\u00A5",
+  euro: "\u20AC",
+  pound: "\u00A3",
 };
+
+/** 数値参照を文字にする。範囲外・サロゲート・数値でないものは参照のまま返す。 */
+const fromCodePoint = (whole: string, code: number): string =>
+  Number.isNaN(code) || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)
+    ? whole
+    : String.fromCodePoint(code);
 
 /** HTML の断片を平文にする。タグを除き、実体参照を戻し、空白をまとめる。 */
 export const stripHtml = (html: string): string =>
   html
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ")
     .replace(/<[^>]*>/g, " ")
     .replace(/&(#\d+|#x[0-9a-f]+|[a-z]+);/gi, (whole, name: string) => {
       if (name.startsWith("#x") || name.startsWith("#X")) {
-        return String.fromCodePoint(Number.parseInt(name.slice(2), 16));
+        return fromCodePoint(whole, Number.parseInt(name.slice(2), 16));
       }
-      if (name.startsWith("#")) return String.fromCodePoint(Number.parseInt(name.slice(1), 10));
+      if (name.startsWith("#")) return fromCodePoint(whole, Number.parseInt(name.slice(1), 10));
       return ENTITIES[name.toLowerCase()] ?? whole;
     })
     .replace(/\s+/g, " ")
@@ -59,6 +81,9 @@ const parser = new XMLParser({
 const text = (value: unknown): string =>
   typeof value === "string" ? value : typeof value === "number" ? String(value) : "";
 
+const isHttpUrl = (link: string): boolean =>
+  URL.canParse(link) && /^https?:$/.test(new URL(link).protocol);
+
 /**
  * RSS 2.0 を読む。リンクか日時の読めない記事は捨てる。本文は `description`
  * （CDATA の HTML でも、実体参照でエスケープした HTML でもよい）を平文にした要約。
@@ -67,11 +92,15 @@ export const parseRss = (xml: string): Array<RawRssItem> => {
   const doc = parser.parse(xml) as {
     rss?: { channel?: { item?: Array<Record<string, unknown>> } };
   };
-  return (doc.rss?.channel?.item ?? []).flatMap((item) => {
+  // channel が無いものは RSS 2.0 ではない（HTML の中継ページ、空文字、Atom、RDF）。item が無いだけなら 0 件。
+  if (typeof doc.rss?.channel !== "object" || doc.rss.channel === null) {
+    throw new Error("not an RSS 2.0 document");
+  }
+  return (doc.rss.channel.item ?? []).flatMap((item) => {
     const link = text(item["link"]).trim();
     const at = Date.parse(text(item["pubDate"]));
     // 記事 id は URL を正規化して作る（new URL）。読めないリンクは捨て、ソース全体を落とさない。
-    if (!URL.canParse(link) || !Number.isFinite(at)) return [];
+    if (!isHttpUrl(link) || !Number.isFinite(at)) return [];
     const summary = Array.from(stripHtml(text(item["description"])))
       .slice(0, MAX_SUMMARY_CHARS)
       .join("");

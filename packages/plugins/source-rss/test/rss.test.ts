@@ -31,7 +31,34 @@ describe("stripHtml", () => {
   });
 });
 
+describe("stripHtml の堅牢性", () => {
+  it("範囲外・サロゲートの数値参照は例外にせず、そのまま残す", () => {
+    expect(stripHtml("a &#x110000; b &#xD800; c &#99999999999;")).toBe(
+      "a &#x110000; b &#xD800; c &#99999999999;",
+    );
+  });
+
+  it("script と style を中身ごと除き、typographic な実体参照を戻す", () => {
+    expect(
+      stripHtml("<style>p{color:red}</style>It&rsquo;s <script>alert(1)</script>a&mdash;b&hellip;"),
+    ).toBe("It\u2019s a\u2014b\u2026");
+  });
+});
+
 describe("parseRss", () => {
+  it("RSS 2.0 でない文書は例外にし、item の無い channel は 0 件にする", () => {
+    expect(() => parseRss("<html><body>challenge</body></html>")).toThrow(
+      "not an RSS 2.0 document",
+    );
+    expect(() => parseRss("")).toThrow("not an RSS 2.0 document");
+    expect(parseRss("<rss><channel><title>x</title></channel></rss>")).toEqual([]);
+  });
+
+  it("http(s) 以外のリンクは捨てる", () => {
+    const xml = `<rss><channel><item><title>x</title><link>javascript:alert(1)</link><pubDate>Mon, 28 Dec 2026 12:00:00 GMT</pubDate></item></channel></rss>`;
+    expect(parseRss(xml)).toEqual([]);
+  });
+
   it("CDATA の見出しと HTML の本文を読み、リンクが無いか読めない記事と日時の無い記事を捨てる", () => {
     const items = parseRss(fixture("breaking.xml"));
     expect(items).toEqual([
@@ -85,6 +112,21 @@ describe("rssPlugin", () => {
         ),
       );
       expect(items).toHaveLength(1);
+    }),
+  );
+
+  it.effect("HTML ページの URL は失敗にし、残りの記事を返す。それだけなら SourceFailure", () =>
+    Effect.gen(function* () {
+      const html = "<html><body>challenge</body></html>";
+      const items = yield* rssPlugin.news!(source(["a", "html"])).pipe(
+        Effect.provideService(HttpFetch, http({ a: fixture("escaped.xml"), html })),
+      );
+      expect(items).toHaveLength(1);
+      const failure = yield* rssPlugin.news!(source(["html"])).pipe(
+        Effect.provideService(HttpFetch, http({ html })),
+        Effect.flip,
+      );
+      expect(failure).toMatchObject({ _tag: "SourceFailure", transient: false });
     }),
   );
 
