@@ -51,6 +51,10 @@ export const ClaudeWriter = Layer.effect(
           return null;
         }
         const base64 = toBase64(bytes);
+        // 期限切れを捨ててから入れる（長く生きる isolate で増え続けないように）。
+        for (const [url, entry] of fetchedPdfs) {
+          if (now - entry.fetchedAt >= PDF_TTL_MILLIS) fetchedPdfs.delete(url);
+        }
         fetchedPdfs.set(context.url, { fetchedAt: now, base64 });
         return base64;
       }).pipe(

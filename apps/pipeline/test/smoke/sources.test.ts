@@ -17,6 +17,9 @@ describe.skipIf(!enabled)("実際のソース（VF_SMOKE=1 のときだけ）", 
         for (const source of fxDaily.sources) {
           const plugin = findPlugin(sourcePlugins, source.kind);
           // news と context で返す型が違うので、件数だけ見る形にそろえる。
+          expect(plugin, source.name).toBeDefined();
+          const role = source.role === "news" ? plugin?.news : plugin?.context;
+          expect(role, `${source.name} の ${source.role}`).toBeDefined();
           const run: Effect.Effect<
             ReadonlyArray<unknown>,
             SourceFailure,

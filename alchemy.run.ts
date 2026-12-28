@@ -17,9 +17,9 @@ export default Alchemy.Stack(
     state: Cloudflare.state(),
   },
   Effect.gen(function* () {
-    // PipelineWorker は stage にかかわらず stub のステージ（StubStages）を配線する。stub は動画を
-    // 作らず、コールバック用のトークンをログに出す。本物のアダプタに置き換えるまで、dev 以外の
-    // stage（`prod`、`alchemy deploy` の既定 `live_${USER}` など）への配備はここで止める。
+    // PipelineWorker は stage にかかわらず、Studio と Channel に stub のステージ（StubStages）を
+    // 配線する（Newsroom は本物）。stub は動画を作らず、コールバック用のトークンをログに出す。
+    // 本物のアダプタに置き換えるまで、dev 以外の stage（`prod`、`alchemy deploy` の既定 `live_${USER}` など）への配備はここで止める。
     // destroy はスタックのプログラムを実行しないので、この検査に止められない。
     const stage = yield* Stage;
     if (!stubsAllowedOn(stage)) {
