@@ -175,4 +175,107 @@ describe("lintScript", () => {
     };
     expect(lint(broken)).toEqual(["verbatim script.greeting.utterances[0]"]);
   });
+
+  it("並びが違うセクションでも中身は検査する", () => {
+    const draft = valid();
+    const broken: Draft = {
+      ...draft,
+      script: {
+        ...draft.script,
+        topics: [
+          {
+            topicId: "topic-1",
+            blocks: [
+              block("premise"),
+              block("deepDive", { utterances: [{ id: "long", text: "あ".repeat(21), cues: [] }] }),
+            ],
+          },
+        ],
+      },
+    };
+    expect(lint(broken)).toEqual([
+      "structure script.topics[0]",
+      "utterance-length script.topics[0].blocks[1].utterances[0]",
+    ]);
+  });
+
+  it("発話の無いブロックは structure", () => {
+    const draft = valid();
+    const broken: Draft = {
+      ...draft,
+      script: { ...draft.script, greeting: block("greeting", { utterances: [] }) },
+    };
+    expect(lint(broken)).toEqual(["structure script.greeting"]);
+  });
+
+  it("期待と違う phase のブロックは structure", () => {
+    const draft = valid();
+    const broken: Draft = {
+      ...draft,
+      script: { ...draft.script, overview: block("detail") },
+    };
+    expect(lint(broken)).toEqual(["structure script.overview"]);
+  });
+
+  it("from が to より後のチャート期間は time-range", () => {
+    const draft = valid();
+    const broken: Draft = {
+      ...draft,
+      script: {
+        ...draft.script,
+        overview: block("overview", {
+          scene: {
+            kind: "price-chart",
+            pair: "USDJPY",
+            tf: "M5",
+            range: { from: "2026-12-28T06:00:00.000Z", to: "2026-12-28T01:00:00.000Z" },
+          },
+        }),
+      },
+    };
+    expect(lint(broken)).toEqual(["time-range script.overview.scene"]);
+  });
+
+  it("本編とショートで発話 id が重複すればショート側が utterance-id", () => {
+    const draft = valid();
+    const broken: Draft = {
+      ...draft,
+      script: {
+        ...draft.script,
+        greeting: block("greeting", {
+          utterances: [{ id: "same", text: "こんにちは。", cues: [] }],
+        }),
+      },
+      short: {
+        ...draft.short,
+        hook: block("hook", { utterances: [{ id: "same", text: "注目です。", cues: [] }] }),
+      },
+    };
+    expect(lint(broken)).toEqual(["utterance-id short.hook.utterances[0]"]);
+  });
+
+  it("日本語のソース見出しを長く写すと verbatim", () => {
+    const jaItems: Array<NewsItem> = [
+      {
+        ...items[0]!,
+        title: "ドル円が急伸し一時百五十五円を突破した",
+        language: "ja",
+      },
+    ];
+    const draft = valid();
+    const broken: Draft = {
+      ...draft,
+      script: {
+        ...draft.script,
+        greeting: block("greeting", {
+          utterances: [{ id: "ja", text: "ドル円が急伸し一時百五十五円", cues: [] }],
+        }),
+      },
+    };
+    const found = lintScript({ ...broken, topics, items: jaItems, window, rules });
+    expect(found.map((v) => `${v.rule} ${v.path}`)).toEqual([
+      "verbatim script.greeting.utterances[0]",
+    ]);
+    expect(found[0]!.message).toContain("「ドル円が急伸し一時百五十」");
+  });
 });

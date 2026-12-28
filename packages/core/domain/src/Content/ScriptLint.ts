@@ -32,13 +32,14 @@ export interface LintInput {
 
 const TOPIC_PHASES: ReadonlyArray<Phase> = ["premise", "detail", "deepDive"];
 
-/** 比べるための正規化: 小文字にし、空白の並びを1つの空白にする。 */
-const flatten = (text: string) => text.toLowerCase().replace(/\s+/g, " ").trim();
+/** 比べるための正規化: NFKC にそろえて小文字にし、空白の並びを1つの空白にする。 */
+const flatten = (text: string) => text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
 
 /** text の長さ n の部分文字列（コードポイント単位）をすべて集める。 */
 const grams = (text: string, n: number): Set<string> => {
-  const chars = Array.from(flatten(text));
   const out = new Set<string>();
+  if (n <= 0) return out;
+  const chars = Array.from(flatten(text));
   for (let i = 0; i + n <= chars.length; i += 1) out.add(chars.slice(i, i + n).join(""));
   return out;
 };
@@ -77,7 +78,7 @@ export const lintScript = (input: LintInput): Array<Violation> => {
         add(
           "time-range",
           path,
-          `チャートの期間 ${range.from}〜${range.to} が対象期間の外か、順序が逆です。`,
+          `チャートの期間 ${range.from}〜${range.to} が対象期間の外か、順序が逆です（対象期間は ${window.from}〜${window.to}、from < to）。`,
         );
       }
       if (topic && !topic.subjects.some((subject) => scene.pair.toUpperCase().includes(subject))) {
@@ -97,7 +98,12 @@ export const lintScript = (input: LintInput): Array<Violation> => {
     }
   };
   const checkCue = (cue: Cue, path: string) => {
-    if (!within(cue.at)) add("time-range", path, `マーカーの時刻 ${cue.at} が対象期間の外です。`);
+    if (!within(cue.at))
+      add(
+        "time-range",
+        path,
+        `マーカーの時刻 ${cue.at} が対象期間の外です（対象期間は ${window.from}〜${window.to}）。`,
+      );
     if (cue.itemId !== undefined && !referenced.has(cue.itemId)) {
       add(
         "item-ref",
@@ -128,13 +134,14 @@ export const lintScript = (input: LintInput): Array<Violation> => {
       if (seenIds.has(utterance.id))
         add("utterance-id", at, `発話の id ${utterance.id} が重複しています。`);
       seenIds.add(utterance.id);
-      if (
-        [...grams(utterance.text, rules.minVerbatimChars)].some((gram) => sourceGrams.has(gram))
-      ) {
+      const matched = [...grams(utterance.text, rules.minVerbatimChars)].find((gram) =>
+        sourceGrams.has(gram),
+      );
+      if (matched !== undefined) {
         add(
           "verbatim",
           at,
-          `ソースの文を ${rules.minVerbatimChars} 文字以上そのまま写しています。言い換えてください。`,
+          `ソースの文を ${rules.minVerbatimChars} 文字以上そのまま写しています（「${matched}」）。言い換えてください。`,
         );
       }
       utterance.cues.forEach((cue, cueIndex) => checkCue(cue, `${at}.cues[${cueIndex}]`));
@@ -159,7 +166,11 @@ export const lintScript = (input: LintInput): Array<Violation> => {
       add(
         "structure",
         path,
-        "各トピックは premise・detail・deepDive の3ブロックをこの順に持ちます。",
+        `各トピックは premise・detail・deepDive の3ブロックをこの順に持ちます（実際: ${section.blocks.map((block) => block.phase).join(",")}）。`,
+      );
+      // 並びが違っても中身は検査する（phase の指摘が二重にならないよう、各ブロック自身の phase を期待値にする）。
+      section.blocks.forEach((block, blockIndex) =>
+        checkBlock(block, `${path}.blocks[${blockIndex}]`, block.phase, topic),
       );
       return;
     }
