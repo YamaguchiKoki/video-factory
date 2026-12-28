@@ -46,10 +46,40 @@ describe("makeFetchHttp", () => {
 
   it.effect("429 と接続エラーは一時的な失敗", () =>
     Effect.gen(function* () {
-      const { fetchImpl } = respond(new Response("", { status: 429 }), new TypeError("reset"));
+      const { calls, fetchImpl } = respond(
+        new Response("", { status: 429 }),
+        new TypeError("reset"),
+      );
       const http = makeFetchHttp({ userAgent: "u", fetch: fetchImpl, retryDelayMillis: 0 });
       const failure = yield* http.getText("https://example.com").pipe(Effect.flip);
       expect(failure).toMatchObject({ status: null, transient: true });
+      expect(calls).toHaveLength(2);
+    }),
+  );
+
+  it.effect("タイムアウトは一時的な失敗", () =>
+    Effect.gen(function* () {
+      const fetchImpl = ((_url: string, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        })) as typeof fetch;
+      const http = makeFetchHttp({
+        userAgent: "u",
+        fetch: fetchImpl,
+        timeoutMillis: 10,
+        retryDelayMillis: 0,
+      });
+      const failure = yield* http.getText("https://example.com").pipe(Effect.flip);
+      expect(failure).toMatchObject({ status: null, transient: true });
+    }),
+  );
+
+  it.effect("getBytes も非 2xx は失敗する", () =>
+    Effect.gen(function* () {
+      const { fetchImpl } = respond(new Response("", { status: 404 }));
+      const http = makeFetchHttp({ userAgent: "u", fetch: fetchImpl, retryDelayMillis: 0 });
+      const failure = yield* http.getBytes("https://example.com/a.pdf").pipe(Effect.flip);
+      expect(failure).toMatchObject({ status: 404, transient: false });
     }),
   );
 

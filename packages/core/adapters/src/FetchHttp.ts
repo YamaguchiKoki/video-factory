@@ -27,6 +27,7 @@ export const makeFetchHttp = (options: FetchHttpOptions) => {
           signal: AbortSignal.timeout(timeout),
         });
         if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
           throw new HttpFailure({
             url,
             status: response.status,

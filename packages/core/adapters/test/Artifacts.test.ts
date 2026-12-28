@@ -31,6 +31,31 @@ describe("Artifacts", () => {
       const store = yield* ArtifactStore;
       const error = yield* getJson(store, {}, "select.topics", Payload).pipe(Effect.flip);
       expect(error._tag).toBe("MissingArtifact");
+      expect(error.artifact).toBe("select.topics");
+    }).pipe(Effect.provide(memoryArtifactStore()), Effect.provide(RuntimeContext.phantom)),
+  );
+
+  it.effect("オブジェクトが無ければ MissingArtifact", () =>
+    Effect.gen(function* () {
+      const store = yield* ArtifactStore;
+      const error = yield* getJson(store, { "a.b": "runs/x/a/b.json" }, "a.b", Payload).pipe(
+        Effect.flip,
+      );
+      expect(error._tag).toBe("MissingArtifact");
+      expect(error.artifact).toBe("a.b");
+    }).pipe(Effect.provide(memoryArtifactStore()), Effect.provide(RuntimeContext.phantom)),
+  );
+
+  it.effect("壊れた JSON は MissingArtifact（malformed）", () =>
+    Effect.gen(function* () {
+      const store = yield* ArtifactStore;
+      yield* store.putText("runs/x/a/b.json", "not json", "application/json");
+      const error = yield* getJson(store, { "a.b": "runs/x/a/b.json" }, "a.b", Payload).pipe(
+        Effect.flip,
+      );
+      expect(error._tag).toBe("MissingArtifact");
+      expect(error.artifact).toBe("a.b");
+      expect(error.message).toContain("malformed");
     }).pipe(Effect.provide(memoryArtifactStore()), Effect.provide(RuntimeContext.phantom)),
   );
 });

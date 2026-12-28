@@ -7,7 +7,7 @@ import type { ArtifactStore } from "./ArtifactStore.ts";
 
 /** 読もうとした成果物が無い、または形が違う。前のステージの成果物が壊れているので恒久的な失敗。 */
 export class MissingArtifact extends Data.TaggedError("MissingArtifact")<{
-  readonly name: string;
+  readonly artifact: string;
   readonly message: string;
 }> {}
 
@@ -40,19 +40,25 @@ export const getJson = <S extends Schema.Codec<unknown, unknown>>(
   Effect.gen(function* () {
     const key = inputs[name];
     if (key === undefined) {
-      return yield* new MissingArtifact({ name, message: `artifact ${name} is not in the inputs` });
+      return yield* new MissingArtifact({
+        artifact: name,
+        message: `artifact ${name} is not in the inputs`,
+      });
     }
     const text = yield* store.getText(key);
     if (text === null) {
       return yield* new MissingArtifact({
-        name,
+        artifact: name,
         message: `artifact ${name} (${key}) was not found`,
       });
     }
     return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(schema))(text).pipe(
       Effect.mapError(
         (error) =>
-          new MissingArtifact({ name, message: `artifact ${name} is malformed: ${error}` }),
+          new MissingArtifact({
+            artifact: name,
+            message: `artifact ${name} is malformed: ${error}`,
+          }),
       ),
     );
   });
