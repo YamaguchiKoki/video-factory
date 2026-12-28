@@ -53,6 +53,9 @@ importers:
       '@alchemy.run/domain':
         specifier: 'catalog:'
         version: 2.0.0-beta.88(@alchemy.run/cloudflare@2.0.0-beta.88(@cloudflare/workers-types@5.20261223.1)(@effect/platform-node@4.2.2(effect@4.2.2)(redis@6.4.0))(@types/node@26.6.12)(alchemy@2.0.0-beta.88(@effect/platform-node@4.2.2(effect@4.2.2)(redis@6.4.0))(effect@4.2.2)(vite@8.4.6(@types/node@26.6.12)(yaml@2.9.1))(ws@8.23.4))(effect@4.2.2)(typescript@5.9.3)(vite@8.4.6(@types/node@26.6.12)(yaml@2.9.1)))(@distilled.cloud/cloudflare@1.0.0-rc.23(effect@4.2.2))(alchemy@2.0.0-beta.88(@effect/platform-node@4.2.2(effect@4.2.2)(redis@6.4.0))(effect@4.2.2)(vite@8.4.6(@types/node@26.6.12)(yaml@2.9.1))(ws@8.23.4))(effect@4.2.2)
+      '@vf/pipeline':
+        specifier: workspace:*
+        version: link:apps/pipeline
       alchemy:
         specifier: 'catalog:'
         version: 2.0.0-beta.88(@effect/platform-node@4.2.2(effect@4.2.2)(redis@6.4.0))(effect@4.2.2)(vite@8.4.6(@types/node@26.6.12)(yaml@2.9.1))(ws@8.23.4)
