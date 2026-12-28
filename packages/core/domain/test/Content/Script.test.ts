@@ -37,7 +37,41 @@ describe("makeScriptSchemas", () => {
       topics: [],
       closing: block("closing", headline),
     };
-    expect(() => Schema.decodeUnknownSync(schemas.Script)(script)).toThrow();
+    // 他は有効で、scene の種別だけが無効。エラーが scene を指すことを確かめる。
+    expect(() => Schema.decodeUnknownSync(schemas.Script)(script)).toThrow(
+      /greeting|scene|price-chart/,
+    );
+    const ok = { ...script, greeting: block("greeting", headline) };
+    expect(Schema.decodeUnknownSync(schemas.Script)(ok).title).toBe("t");
+  });
+
+  it("パックで有効でない cue 種別は拒否する", () => {
+    const withCue = (cue: unknown) => ({
+      title: "t",
+      greeting: {
+        ...block("greeting", headline),
+        utterances: [{ id: "g-1", text: "x", cues: [cue] }],
+      },
+      overview: block("overview", headline),
+      topics: [],
+      closing: block("closing", headline),
+    });
+    const marker = { kind: "event-marker", at: "2026-12-28T01:30:00.000Z", label: "l" };
+    expect(Schema.decodeUnknownSync(schemas.Script)(withCue(marker)).title).toBe("t");
+    expect(() =>
+      Schema.decodeUnknownSync(schemas.Script)(withCue({ kind: "hologram", label: "l" })),
+    ).toThrow();
+  });
+
+  it("scene か cue の種別が空のパックは例外になる", () => {
+    expect(() => makeScriptSchemas({ scenes: [], cues: ["event-marker"] })).toThrow(/scene/);
+    expect(() => makeScriptSchemas({ scenes: ["headline-card"], cues: [] })).toThrow(/cue/);
+  });
+
+  it("Object.prototype 上の名前は知らない種別として扱う", () => {
+    expect(() => makeScriptSchemas({ scenes: ["toString"], cues: ["event-marker"] })).toThrow(
+      /toString/,
+    );
   });
 
   it("cue を発話に付けられる", () => {
@@ -61,6 +95,8 @@ describe("makeScriptSchemas", () => {
   });
 
   it("知らないビジュアル種別を指定するとエラーになる", () => {
-    expect(() => makeScriptSchemas({ scenes: ["hologram"], cues: [] })).toThrow(/hologram/);
+    expect(() => makeScriptSchemas({ scenes: ["hologram"], cues: ["event-marker"] })).toThrow(
+      /hologram/,
+    );
   });
 });

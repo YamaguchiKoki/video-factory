@@ -62,6 +62,10 @@ export interface Draft {
   readonly short: Short;
 }
 
+/**
+ * 台本のスキーマ一式。パックごとに種別を絞った共用体でできている。
+ * これで encode する値は、同じパックのスキーマで decode したものに限る。
+ */
 export interface ScriptSchemas {
   readonly Outline: Schema.Codec<Outline>;
   readonly Draft: Schema.Codec<Draft>;
@@ -73,24 +77,21 @@ const pick = <K extends string, S extends Schema.Top>(
   table: Record<K, S>,
   kinds: ReadonlyArray<string>,
   what: string,
-): ReadonlyArray<S> =>
-  kinds.map((kind) => {
-    if (!(kind in table)) throw new Error(`unknown ${what} kind: ${kind}`);
+): ReadonlyArray<S> => {
+  // 空の共用体は JSON Schema で {"not":{}} になり、Claude の構造化出力が 400 で拒否する。
+  if (kinds.length === 0) throw new Error(`pack must enable at least one ${what} kind`);
+  return kinds.map((kind) => {
+    if (!Object.hasOwn(table, kind)) throw new Error(`unknown ${what} kind: ${kind}`);
     return table[kind as K];
   });
+};
 
-/**
- * パックで有効なビジュアル種別だけを許す台本のスキーマを作る（全体 spec §4.4 の原則3）。
- * LLM の構造化出力にも、受け取った値の検証にも使う。知らない種別は例外（パックのテストで止める）。
- */
-export const makeScriptSchemas = (visuals: {
-  readonly scenes: ReadonlyArray<string>;
-  readonly cues: ReadonlyArray<string>;
-}): ScriptSchemas => {
-  const scenes = pick(sceneKinds, visuals.scenes, "scene");
-  const cues = pick(cueKinds, visuals.cues, "cue");
+const build = (
+  scenes: ReadonlyArray<(typeof sceneKinds)[keyof typeof sceneKinds]>,
+  cues: ReadonlyArray<(typeof cueKinds)[keyof typeof cueKinds]>,
+) => {
   const SceneSchema = Schema.Union(scenes);
-  const CueSchema = cues.length === 0 ? Schema.Never : Schema.Union(cues);
+  const CueSchema = Schema.Union(cues);
   const UtteranceSchema = Schema.Struct({
     id: Schema.String,
     text: Schema.String,
@@ -129,11 +130,31 @@ export const makeScriptSchemas = (visuals: {
     ),
   });
   const DraftSchema = Schema.Struct({ script: ScriptSchema, short: ShortSchema });
-  // 選んだ種別の共用体は Scene / Cue の部分型なので、全種別の型として扱ってよい。
   return {
-    Outline: OutlineSchema as unknown as Schema.Codec<Outline>,
-    Draft: DraftSchema as unknown as Schema.Codec<Draft>,
-    Script: ScriptSchema as unknown as Schema.Codec<Script>,
-    Short: ShortSchema as unknown as Schema.Codec<Short>,
+    Outline: OutlineSchema,
+    Draft: DraftSchema,
+    Script: ScriptSchema,
+    Short: ShortSchema,
   };
+};
+
+// 全種別で組んだスキーマがインターフェースと食い違ったら、ここで型エラーになる（キャストなし）。
+const _full: ScriptSchemas = build(Object.values(sceneKinds), Object.values(cueKinds));
+void _full;
+
+/**
+ * パックで有効なビジュアル種別だけを許す台本のスキーマを作る（全体 spec §4.4 の原則3）。
+ * LLM の構造化出力にも、受け取った値の検証にも使う。
+ * 知らない種別と、scene・cue の種別が空のパックは例外（パックのテストで止める）。
+ */
+export const makeScriptSchemas = (visuals: {
+  readonly scenes: ReadonlyArray<string>;
+  readonly cues: ReadonlyArray<string>;
+}): ScriptSchemas => {
+  const built = build(
+    pick(sceneKinds, visuals.scenes, "scene"),
+    pick(cueKinds, visuals.cues, "cue"),
+  );
+  // 選んだ種別の共用体は Scene / Cue の部分型なので、全種別の型として扱ってよい。
+  return built as unknown as ScriptSchemas;
 };
