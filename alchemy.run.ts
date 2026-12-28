@@ -4,6 +4,7 @@ import PipelineWorker from "@vf/pipeline/PipelineWorker";
 import { StubStageNotAllowed, stubsAllowedOn } from "@vf/pipeline/outbound/StubStages";
 import * as Alchemy from "alchemy";
 import * as Output from "alchemy/Output";
+import { defaultProviderMode } from "alchemy/ProviderMode";
 import { Stage } from "alchemy/Stage";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
@@ -26,8 +27,26 @@ export default Alchemy.Stack(
     }
     const pipeline = yield* PipelineWorker;
 
-    // Worker 全体を Access で守る（workers.dev とバージョンのプレビュー URL を含む）。
-    // 許可するメールアドレスはリポジトリに置かず、配備時の環境変数で渡す。
+    // alchemy dev のローカルの Worker にはクラウド側の ID も公開 URL も無く、Access で守れない。
+    // ローカルでは Worker の dev.access がログイン済みの1人を模すので、Access は配備のときだけ作る。
+    const callbackBypassDomain =
+      (yield* defaultProviderMode) === "local" ? undefined : yield* protectWithAccess(pipeline);
+
+    return {
+      url: pipeline.url.as<string>(),
+      crons: pipeline.crons,
+      callbackBypassDomain,
+    };
+  }),
+);
+
+/**
+ * Worker 全体を Access で守り（workers.dev とバージョンのプレビュー URL を含む）、
+ * ジョブのコールバックだけを通す。許可するメールアドレスはリポジトリに置かず、
+ * 配備時の環境変数で渡す。
+ */
+const protectWithAccess = (pipeline: Effect.Success<typeof PipelineWorker>) =>
+  Effect.gen(function* () {
     const allowedEmail = yield* Config.String("ACCESS_ALLOWED_EMAIL");
     yield* Cloudflare.Access.Application("PipelineAccess", {
       type: "self_hosted",
@@ -47,11 +66,5 @@ export default Alchemy.Stack(
         .pipe(Output.map((url: string) => `${new URL(url).host}/jobs/callback`)),
       policies: [{ decision: "bypass", include: ["everyone"] }],
     });
-
-    return {
-      url: pipeline.url.as<string>(),
-      crons: pipeline.crons,
-      callbackBypassDomain: callbackBypass.domain,
-    };
-  }),
-);
+    return callbackBypass.domain;
+  });

@@ -54,6 +54,17 @@ Worker は、Access が通したリクエストに付く `ctx.access` から操�
 | `GET /jobs/callback` | 405（Worker に届く） |
 | `POST /jobs/callback`（本文が空） | 400（Worker に届く） |
 
+## ローカル（`alchemy dev`）
+
+Access アプリケーションは配備のときだけ作る。ローカルの Worker にはクラウド側の ID も公開 URL も無いため。
+ローカルでは Worker の `dev.access` が `dev@localhost` のログインを模すので、運用 API を普通の curl で呼べる。
+`ACCESS_ALLOWED_EMAIL` は要らない。
+
+```
+JOB_TOKEN_SECRET=... pnpm exec alchemy dev
+curl -X POST http://localhost:<port>/api/episodes/start -H 'content-type: application/json' -d '{"packId":"fx-daily"}'
+```
+
 ## E2E
 
 運用 API は、普通のターミナルで一度ログインしてから `cloudflared access curl` で呼ぶ。
