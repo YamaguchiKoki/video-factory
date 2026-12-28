@@ -4083,7 +4083,7 @@ describe("AccessConfig", () => {
 
 `apps/pipeline/test/StubStages.test.ts`:
 ```ts
-import { expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import { ArtifactStore, memoryArtifactStore } from "@vf/adapters/ArtifactStore";
 import { verifyJobToken } from "@vf/adapters/JobToken";
 import { PackId, RunId } from "@vf/domain/Episode/Episode.id";
@@ -4096,7 +4096,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
 import { JobSecret } from "../src/JobSecret.ts";
-import { StubStages } from "../src/StubStages.ts";
+import { StubStages, stubsAllowedOn } from "../src/StubStages.ts";
 
 const SECRET = "test-secret-0123456789abcdefghijklmnop";
 const args = {
@@ -4147,6 +4147,16 @@ it.effect("startRender はコールバックで検証できるトークンをロ
     expect(claims).toMatchObject({ runId: args.runId, attempt: 1, job: "render", jobAttempt: 2 });
   }).pipe(Effect.provide(TestLayer), Effect.provide(RuntimeContext.phantom)),
 );
+
+describe("stubsAllowedOn", () => {
+  it.each(["dev", "dev_alice"])("%s では stub を許す", (stage) => {
+    expect(stubsAllowedOn(stage)).toBe(true);
+  });
+
+  it.each(["prod", "live_alice", "development", "staging"])("%s では stub を許さない", (stage) => {
+    expect(stubsAllowedOn(stage)).toBe(false);
+  });
+});
 ```
 
 - [ ] **Step 3: テストが失敗することを確認**
@@ -4479,6 +4489,13 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { JobSecret } from "./JobSecret.ts";
 
+/**
+ * stub を配線してよい stage か。`dev`（Task 13 の配備）と、`alchemy dev` の既定 `dev_${USER}` だけ。
+ * 本物のアダプタ（サブプロジェクト2〜5）に置き換えるまで、ほかの stage への配備は alchemy.run.ts で止める。
+ */
+export const stubsAllowedOn = (stage: string): boolean =>
+  stage === "dev" || stage.startsWith("dev_");
+
 /** コールバック用トークンの有効期間（秒）。 */
 const CALLBACK_TOKEN_TTL_SECONDS = 2 * 60 * 60;
 
@@ -4556,7 +4573,7 @@ export const StubStages = Layer.mergeAll(StubNewsroom, StubStudio, StubChannel);
 - [ ] **Step 5: テストが通ることを確認**
 
 Run: `pnpm --filter @vf/domain test && pnpm --filter @vf/pipeline test && pnpm --filter @vf/pipeline typecheck`
-Expected: PASS（pipeline は packs 2件、cron 5件、manualStart 8件、JobSecret 3件、AccessAuth 9件、StubStages 2件）
+Expected: PASS（pipeline は packs 2件、cron 5件、manualStart 8件、JobSecret 3件、AccessAuth 9件、StubStages 8件）
 
 - [ ] **Step 6: コミット**
 
@@ -5148,7 +5165,9 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as DomainCloudflare from "@alchemy.run/domain/Cloudflare";
 import PipelineWorker from "@vf/pipeline/PipelineWorker";
+import { stubsAllowedOn } from "@vf/pipeline/StubStages";
 import * as Alchemy from "alchemy";
+import { Stage } from "alchemy/Stage";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -5159,6 +5178,19 @@ export default Alchemy.Stack(
     state: Cloudflare.state(),
   },
   Effect.gen(function* () {
+    // PipelineWorker は stage にかかわらず stub のステージ（StubStages）を配線する。stub は動画を
+    // 作らず、コールバック用のトークンをログに出す。本物のアダプタに置き換えるまで、dev 以外の
+    // stage（`prod`、`alchemy deploy` の既定 `live_${USER}` など）への配備はここで止める。
+    // destroy はスタックのプログラムを実行しないので、この検査に止められない。
+    const stage = yield* Stage;
+    if (!stubsAllowedOn(stage)) {
+      return yield* Effect.die(
+        new Error(
+          `stage "${stage}" への配備は止めている: pipeline はまだ stub のステージを配線している。` +
+            `dev（--stage dev、または alchemy dev の既定 dev_\${USER}）だけに配備できる。`,
+        ),
+      );
+    }
     const pipeline = yield* PipelineWorker;
     return { url: pipeline.url.as<string>(), crons: pipeline.crons };
   }),
@@ -5216,6 +5248,8 @@ git commit -m "feat(pipeline): Worker（cron・運用 API・手動起動・ジ�
 
 コンテナの起動とコールバックの部分は、レンダラ（サブプロジェクト4）で確かめる。この Task では、stub がログに出すトークンを使ってコールバックを手動で送り、コールバックの経路だけを確かめる。
 
+**配備先は dev だけ**: PipelineWorker は stage にかかわらず stub のステージを配線する（動画を作らず、コールバック用のトークンをログに出す）。そのため `alchemy.run.ts` は、stage が `dev` か `dev_*`（`alchemy dev` の既定 `dev_${USER}`）でなければ、スタックのプログラムの最初で配備を止める（`stubsAllowedOn`）。`pnpm run deploy` に `--stage` を付け忘れると、既定の `live_${USER}` になって止まる。本物のアダプタに置き換えたサブプロジェクトで、この検査を外すか緩める。
+
 - [ ] **Step 1: alchemy の認証情報を設定**
 
 `Cloudflare.state()` とプロバイダは、`alchemy dev` でも Cloudflare の認証情報を要求する。ユーザーが `pnpm exec alchemy profile edit --profile default --add Cloudflare` を実行して、アカウントを設定する。そのうえで Task 12 の Step 5（ローカルでの起動と 401 の確認）を行う。
@@ -5235,7 +5269,7 @@ export ACCESS_AUD="<AUD タグ>"
 export JOB_TOKEN_SECRET="$(openssl rand -hex 32)"
 pnpm run deploy --stage dev
 ```
-Expected: 出力の `url` に Worker の URL、`crons` に `*/30 * * * *` が表示される。`JOB_TOKEN_SECRET` が32バイト未満、`ACCESS_ISSUER` が `https://<team>.cloudflareaccess.com` の形でない（パスや末尾のスラッシュがある）、または `ACCESS_AUD` が空なら、配備が設定エラーで失敗する。
+Expected: 出力の `url` に Worker の URL、`crons` に `*/30 * * * *` が表示される。`JOB_TOKEN_SECRET` が32バイト未満、`ACCESS_ISSUER` が `https://<team>.cloudflareaccess.com` の形でない（パスや末尾のスラッシュがある）、または `ACCESS_AUD` が空なら、配備が設定エラーで失敗する。`--stage` が `dev` / `dev_*` 以外なら、stub を配線している旨のエラーで止まる。
 
 - [ ] **Step 4: E2E（spike 4）を実施し、runbook に記録**
 

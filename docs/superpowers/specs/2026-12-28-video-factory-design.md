@@ -385,7 +385,7 @@ packages/
     visual-key-number/
   genres/
     fx-daily/                 マニフェスト、persona、glossary
-alchemy.run.ts                スタック定義（stage: dev / prod）
+alchemy.run.ts                スタック定義（stage: dev / prod。stub を配線している間は dev 以外への配備を止める）
 ```
 
 **依存の向き**: `apps → genres → plugins → core/domain`、`apps → core/adapters → core/domain`。

@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import { ArtifactStore, memoryArtifactStore } from "@vf/adapters/ArtifactStore";
 import { verifyJobToken } from "@vf/adapters/JobToken";
 import { PackId, RunId } from "@vf/domain/Episode/Episode.id";
@@ -11,7 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
 import { JobSecret } from "../src/JobSecret.ts";
-import { StubStages } from "../src/StubStages.ts";
+import { StubStages, stubsAllowedOn } from "../src/StubStages.ts";
 
 const SECRET = "test-secret-0123456789abcdefghijklmnop";
 const args = {
@@ -62,3 +62,13 @@ it.effect("startRender はコールバックで検証できるトークンをロ
     expect(claims).toMatchObject({ runId: args.runId, attempt: 1, job: "render", jobAttempt: 2 });
   }).pipe(Effect.provide(TestLayer), Effect.provide(RuntimeContext.phantom)),
 );
+
+describe("stubsAllowedOn", () => {
+  it.each(["dev", "dev_alice"])("%s では stub を許す", (stage) => {
+    expect(stubsAllowedOn(stage)).toBe(true);
+  });
+
+  it.each(["prod", "live_alice", "development", "staging"])("%s では stub を許さない", (stage) => {
+    expect(stubsAllowedOn(stage)).toBe(false);
+  });
+});
