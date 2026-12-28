@@ -8,7 +8,10 @@ import {
 import { EpisodeStatus } from "./Episode/views/EpisodeStatus.view.ts";
 import { JobDeadline, JobDeadlineLive } from "./Episode/policies/JobDeadline.policy.ts";
 import { Notifications, NotificationsLive } from "./Episode/policies/Notifications.policy.ts";
-import { ProduceEpisode, ProduceEpisodeLive } from "./Episode/sagas/ProduceEpisode.saga.ts";
+import {
+  ProduceEpisode,
+  ProduceEpisodeLive,
+} from "./Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts";
 import { ReviewDeadline, ReviewDeadlineLive } from "./Episode/policies/ReviewDeadline.policy.ts";
 
 export class VideoFactory extends Domain.Model("VideoFactory", {

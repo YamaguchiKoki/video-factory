@@ -11,7 +11,7 @@ import { JobFinished } from "../src/Episode/events/SharedEvents.ts";
 import { JobStarted } from "../src/Episode/commands/StartJob.command.ts";
 import { ScriptSubmittedForReview } from "../src/Episode/commands/SubmitForReview.command.ts";
 import type { EpisodeSettings } from "../src/Episode/values/EpisodeSettings.ts";
-import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts";
 import { Channel } from "../src/External/Channel.external.ts";
 import { Newsroom } from "../src/External/Newsroom.external.ts";
 import { Studio } from "../src/External/Studio.external.ts";

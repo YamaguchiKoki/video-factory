@@ -2,7 +2,7 @@ import { Story } from "@alchemy.run/domain/Story";
 import { it } from "@effect/vitest";
 import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
 import { EpisodeFailed } from "../src/Episode/commands/MarkFailed.command.ts";
-import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts";
 import { RecordJobResult } from "../src/Episode/commands/RecordJobResult.command.ts";
 import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
 import { EpisodeRetried, RetryEpisode } from "../src/Episode/commands/RetryEpisode.command.ts";

@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-28-video-factory-design.md`（§6 がこの計画の対象）
 
-> **実装後のレイアウト変更:** 実装完了後、domain パッケージを「サブドメイン/種類別フォルダ」構成（`Episode/{aggregate,commands,events,rejections,policies,sagas,views,values}/`、`Production/` → `External/`、Api は `api/`）に移した。`apps/pipeline` も入口ごとのフォルダ（`start/`、`operator/`、`jobs/`、`outbound/`。test も同じ構成）に移した。本文のファイルパスは新構成に更新済みだが、コードブロック内の同階層相対 import（`./X.ts`）は旧構成のまま残っている。正しい import は実コードを参照すること。
+> **実装後のレイアウト変更:** 実装完了後、domain パッケージを「サブドメイン/種類別フォルダ」構成（`Episode/{aggregate,commands,events,rejections,policies,sagas,views,values}/`、`Production/` → `External/`、Api は `api/`）に移した。`apps/pipeline` も入口ごとのフォルダ（`start/`、`operator/`、`jobs/`、`outbound/`。test も同じ構成）に移した。さらに ProduceEpisode Saga は `sagas/ProduceEpisode/` に分け、`ProduceEpisode.saga.ts` には宣言と工程の順番だけを残した（準備と1ステージの基本形は `run.ts`、台本・描画・公開はそれぞれ `script.ts`・`render.ts`・`publish.ts`、待ち合わせ地点は `deferreds.ts`）。本文の Saga のコードは分割前の1ファイル版である。本文のファイルパスは新構成に更新済みだが、コードブロック内の同階層相対 import（`./X.ts`）は旧構成のまま残っている。正しい import は実コードを参照すること。
 
 ---
 
@@ -1994,7 +1994,7 @@ git commit -m "feat(domain): ステージ単位の外部システムと Notifier
 ### Task 7: Walking skeleton — Saga と Policy（差し戻し1回を含む一連の流れ）
 
 **Files:**
-- Create: `packages/core/domain/src/Episode/sagas/ProduceEpisode.saga.ts`, `EpisodeOrchestration.policy.ts`, `ReviewDeadline.policy.ts`, `JobDeadline.policy.ts`, `Notifications.policy.ts`
+- Create: `packages/core/domain/src/Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts`, `EpisodeOrchestration.policy.ts`, `ReviewDeadline.policy.ts`, `JobDeadline.policy.ts`, `Notifications.policy.ts`
 - Modify: `packages/core/domain/src/VideoFactory.model.ts`, `packages/core/domain/test/Model.test.ts`, `packages/core/domain/test/Idempotency.story.test.ts`
 - Create: `packages/core/domain/test/fixtures.ts`, `packages/core/domain/test/steps.ts`
 - Test: `packages/core/domain/test/Pipeline.story.test.ts`
@@ -2078,7 +2078,7 @@ import { JobFinished } from "../src/Episode/events/SharedEvents.ts";
 import { JobStarted } from "../src/Episode/commands/StartJob.command.ts";
 import { ScriptSubmittedForReview } from "../src/Episode/commands/SubmitForReview.command.ts";
 import type { EpisodeSettings } from "../src/Episode/values/EpisodeSettings.ts";
-import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts";
 import { Channel } from "../src/External/Channel.external.ts";
 import { Newsroom } from "../src/External/Newsroom.external.ts";
 import { Studio } from "../src/External/Studio.external.ts";
@@ -2189,7 +2189,7 @@ import { Story } from "@alchemy.run/domain/Story";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { ApproveScript } from "../src/Episode/commands/ApproveScript.command.ts";
-import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts";
 import { RejectEpisode } from "../src/Episode/commands/RejectEpisode.command.ts";
 import { EpisodeFailed } from "../src/Episode/commands/MarkFailed.command.ts";
 import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
@@ -2357,11 +2357,11 @@ it.effect("ステージが defect で落ちたら、その内容を失敗の理�
 - [ ] **Step 3: テストが失敗することを確認**
 
 Run: `pnpm --filter @vf/domain test -- Pipeline`
-Expected: FAIL（`../src/Episode/sagas/ProduceEpisode.saga.ts` が見つからない）
+Expected: FAIL（`../src/Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts` が見つからない）
 
 - [ ] **Step 4: Saga を実装**
 
-`packages/core/domain/src/Episode/sagas/ProduceEpisode.saga.ts`:
+`packages/core/domain/src/Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
 import * as Cause from "effect/Cause";
@@ -5333,7 +5333,7 @@ import { Story } from "@alchemy.run/domain/Story";
 import { it } from "@effect/vitest";
 import { ApproveScript } from "../src/Episode/commands/ApproveScript.command.ts";
 import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
-import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts";
 import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
 import { RejectEpisode } from "../src/Episode/commands/RejectEpisode.command.ts";
 import {
@@ -5501,7 +5501,7 @@ import { Story } from "@alchemy.run/domain/Story";
 import { it } from "@effect/vitest";
 import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
 import { EpisodeFailed } from "../src/Episode/commands/MarkFailed.command.ts";
-import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts";
 import { RecordJobResult } from "../src/Episode/commands/RecordJobResult.command.ts";
 import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
 import { JobFinished } from "../src/Episode/events/SharedEvents.ts";
@@ -5716,7 +5716,7 @@ import { Story } from "@alchemy.run/domain/Story";
 import { it } from "@effect/vitest";
 import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
 import { EpisodeFailed } from "../src/Episode/commands/MarkFailed.command.ts";
-import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts";
 import { RecordJobResult } from "../src/Episode/commands/RecordJobResult.command.ts";
 import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
 import { EpisodeRetried, RetryEpisode } from "../src/Episode/commands/RetryEpisode.command.ts";
@@ -5916,7 +5916,7 @@ import {
   PublishApproved,
 } from "../src/Episode/commands/ApprovePublish.command.ts";
 import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
-import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts";
 import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
 import { RejectEpisode } from "../src/Episode/commands/RejectEpisode.command.ts";
 import { EpisodeRejected } from "../src/Episode/events/SharedEvents.ts";

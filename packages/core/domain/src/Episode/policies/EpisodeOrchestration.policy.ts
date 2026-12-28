@@ -3,12 +3,8 @@ import * as Effect from "effect/Effect";
 import { PublishApproved } from "../commands/ApprovePublish.command.ts";
 import { Episode } from "../aggregate/Episode.aggregate.ts";
 import { sagaKeyOf } from "../aggregate/Episode.id.ts";
-import {
-  jobDeferred,
-  ProduceEpisode,
-  PublishApproval,
-  reviewDeferred,
-} from "../sagas/ProduceEpisode.saga.ts";
+import { jobDeferred, PublishApproval, reviewDeferred } from "../sagas/ProduceEpisode/deferreds.ts";
+import { ProduceEpisode } from "../sagas/ProduceEpisode/ProduceEpisode.saga.ts";
 import { RevisionRequested } from "../commands/RequestRevision.command.ts";
 import { EpisodeRequested } from "../commands/RequestEpisode.command.ts";
 import { EpisodeRetried } from "../commands/RetryEpisode.command.ts";

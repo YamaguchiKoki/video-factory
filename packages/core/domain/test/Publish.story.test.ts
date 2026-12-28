@@ -6,7 +6,7 @@ import {
   PublishApproved,
 } from "../src/Episode/commands/ApprovePublish.command.ts";
 import { EpisodeStatus } from "../src/Episode/views/EpisodeStatus.view.ts";
-import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts";
 import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
 import { RejectEpisode } from "../src/Episode/commands/RejectEpisode.command.ts";
 import { EpisodeRejected } from "../src/Episode/events/SharedEvents.ts";

@@ -7,7 +7,7 @@ import { PackId, RunId, sagaKeyOf } from "../src/Episode/aggregate/Episode.id.ts
 import type { EpisodeSettings } from "../src/Episode/values/EpisodeSettings.ts";
 import { ExpireReview } from "../src/Episode/commands/ExpireReview.command.ts";
 import { EpisodeFailed } from "../src/Episode/commands/MarkFailed.command.ts";
-import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode.saga.ts";
+import { ProduceEpisode } from "../src/Episode/sagas/ProduceEpisode/ProduceEpisode.saga.ts";
 import { StageCompleted } from "../src/Episode/commands/RecordStageCompleted.command.ts";
 import { EpisodeRequested } from "../src/Episode/commands/RequestEpisode.command.ts";
 import { EpisodeRetried, RetryEpisode } from "../src/Episode/commands/RetryEpisode.command.ts";
