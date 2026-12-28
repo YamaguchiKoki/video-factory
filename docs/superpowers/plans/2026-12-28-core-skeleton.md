@@ -78,6 +78,7 @@ packages/core/domain/                @vf/domain
       ExpireJob.command.ts
       SubmitForPublish.command.ts    + PublishApprovalRequested
       ApprovePublish.command.ts      + PublishApproved, NotAwaitingPublish
+      BeginPublish.command.ts        + PublishStarted（公開直前の確認）
       RecordPublished.command.ts     + EpisodePublished
       MarkFailed.command.ts          + EpisodeFailed
       RetryEpisode.command.ts        + EpisodeRetried, NotFailed
@@ -889,7 +890,7 @@ git commit -m "feat(domain): ジャンルパックのスキーマ（コア項目
 
 **Files:**
 - Create: `packages/core/domain/src/Episode/EpisodeState.ts`, `SharedEvents.ts`, `NotAwaitingReview.rejection.ts`, `StaleRevision.rejection.ts`
-- Create: コマンドファイル 15 個（下記）
+- Create: コマンドファイル 16 個（下記）
 - Create: `packages/core/domain/src/Episode/Episode.aggregate.ts`
 
 集約は Story で検証する（Task 7 以降）。ここではコンパイルが通るところまで作り、Task 6 のモデル定義テストで検証する。
@@ -1284,6 +1285,27 @@ export class ApprovePublish extends Domain.Command(
 ) {}
 ```
 
+`packages/core/domain/src/Episode/BeginPublish.command.ts`:
+```ts
+import * as Domain from "@alchemy.run/domain";
+import * as Schema from "effect/Schema";
+import { RunId } from "./Episode.id.ts";
+
+/** 公開してよいと Episode が判断した。Saga はこれを見てから Channel.publish を呼ぶ。 */
+export class PublishStarted extends Domain.Event("PublishStarted", {
+  attempt: Schema.Int,
+}) {}
+
+export class BeginPublish extends Domain.Command(
+  "BeginPublish",
+  { input: { runId: RunId, attempt: Schema.Int }, events: [PublishStarted] },
+  {
+    description:
+      "Saga が公開の直前に、まだ公開してよいかを Episode に確かめる。却下・失敗・別の試行なら何もしない。",
+  },
+) {}
+```
+
 `packages/core/domain/src/Episode/RecordPublished.command.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
@@ -1368,6 +1390,7 @@ export class RetryEpisode extends Domain.Command(
 import * as Domain from "@alchemy.run/domain";
 import { ApproveScript } from "./ApproveScript.command.ts";
 import { ApprovePublish, NotAwaitingPublish, PublishApproved } from "./ApprovePublish.command.ts";
+import { BeginPublish, PublishStarted } from "./BeginPublish.command.ts";
 import { RunId } from "./Episode.id.ts";
 import { EpisodeState, isActive, progressOf } from "./EpisodeState.ts";
 import { ExpireJob } from "./ExpireJob.command.ts";
@@ -1441,6 +1464,7 @@ export class Episode extends Domain.Aggregate("Episode", {
     ExpireJob,
     SubmitForPublish,
     ApprovePublish,
+    BeginPublish,
     RecordPublished,
     MarkFailed,
     RetryEpisode,
@@ -1554,6 +1578,13 @@ export class Episode extends Domain.Aggregate("Episode", {
       s._tag !== "AwaitingPublish"
         ? new NotAwaitingPublish()
         : [new PublishApproved({ attempt: s.attempt, by: cmd.by })],
+    // 却下と公開の競合をここで決める。再実行されても同じ答えになるよう、状態は変えない。
+    BeginPublish: (s, cmd) =>
+      s._tag === "InProgress" &&
+      s.attempt === cmd.attempt &&
+      (!s.settings.publishGate || s.publishApproved)
+        ? [new PublishStarted({ attempt: cmd.attempt })]
+        : [],
     RecordPublished: (s, cmd) =>
       s._tag === "InProgress" && s.attempt === cmd.attempt
         ? [new EpisodePublished({ attempt: cmd.attempt, videoIds: cmd.videoIds })]
@@ -1650,6 +1681,7 @@ export class Episode extends Domain.Aggregate("Episode", {
             publishApproved: true,
           }
         : s,
+    PublishStarted: (s) => s,
     EpisodePublished: (_, e) => ({
       _tag: "Published" as const,
       attempt: e.attempt,
@@ -1876,6 +1908,8 @@ git commit -m "feat(domain): ステージ単位の外部システムと Notifier
 
 このタスクで設計の前提（Saga のキー `{runId}#{attempt}` と、実行時に名前を組み立てる DurableDeferred）を確かめる。
 
+却下（`RejectEpisode`）による interrupt は、Saga が次に待つところまで届かない。そのため package の実行中などに却下されると、そのまま公開まで進んでしまう。これを防ぐため、Saga は公開の直前に `BeginPublish` を送り、`PublishStarted` が出たときだけ `Channel.publish` を呼ぶ（却下と公開の競合は Episode が決める）。
+
 - [ ] **Step 1: テスト用の値とヘルパーを作成**
 
 `packages/core/domain/test/fixtures.ts`:
@@ -1942,6 +1976,7 @@ export const makeStory = () => {
 `packages/core/domain/test/steps.ts`:
 ```ts
 import { Story } from "@alchemy.run/domain/Story";
+import { PublishStarted } from "../src/Episode/BeginPublish.command.ts";
 import { EpisodePublished } from "../src/Episode/RecordPublished.command.ts";
 import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
 import { RecordJobResult } from "../src/Episode/RecordJobResult.command.ts";
@@ -2045,6 +2080,7 @@ export const packageAndPublish = (attempt: number) => [
 ];
 
 export const publish = (attempt: number) => [
+  Story.then(ep, new PublishStarted({ attempt })),
   Story.call(Channel.publish, { runId: RUN }),
   Story.succeed(Channel.publish, { artifacts: ART.publish, videoIds: ["yt-long", "yt-short"] }),
   Story.then(ep, new EpisodePublished({ attempt, videoIds: ["yt-long", "yt-short"] })),
@@ -2060,12 +2096,40 @@ import { Story } from "@alchemy.run/domain/Story";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { ApproveScript } from "../src/Episode/ApproveScript.command.ts";
+import { ProduceEpisode } from "../src/Episode/ProduceEpisode.saga.ts";
+import { RejectEpisode } from "../src/Episode/RejectEpisode.command.ts";
+import { EpisodeFailed } from "../src/Episode/MarkFailed.command.ts";
 import { StageCompleted } from "../src/Episode/RecordStageCompleted.command.ts";
 import { RequestRevision, RevisionRequested } from "../src/Episode/RequestRevision.command.ts";
-import { ScriptApproved } from "../src/Episode/SharedEvents.ts";
+import { EpisodeRejected, ScriptApproved } from "../src/Episode/SharedEvents.ts";
+import { JobStarted } from "../src/Episode/StartJob.command.ts";
 import { Newsroom } from "../src/Production/Newsroom.external.ts";
-import { ART, ep, makeStory, RUN, settings } from "./fixtures.ts";
-import { collectAndSelect, finishAfterScript, requestEpisode, writeForReview } from "./steps.ts";
+import { StageFailure } from "../src/Production/StageFailure.rejection.ts";
+import { Studio } from "../src/Production/Studio.external.ts";
+import { ART, ep, key, makeStory, RUN, settings } from "./fixtures.ts";
+
+const throughResolveVisuals = () => [
+  Story.call(Newsroom.write, { runId: RUN, revision: 1, feedback: null }),
+  Story.succeed(Newsroom.write, { artifacts: ART.script(1) }),
+  Story.then(ep, new StageCompleted({ attempt: 1, stage: "script", artifacts: ART.script(1) })),
+  Story.call(Studio.narrate, { runId: RUN }),
+  Story.succeed(Studio.narrate, { artifacts: ART.voice }),
+  Story.then(ep, new StageCompleted({ attempt: 1, stage: "voice", artifacts: ART.voice })),
+  Story.call(Studio.resolveVisuals, { runId: RUN }),
+  Story.succeed(Studio.resolveVisuals, { artifacts: ART.resolveVisuals }),
+  Story.then(
+    ep,
+    new StageCompleted({ attempt: 1, stage: "resolveVisuals", artifacts: ART.resolveVisuals }),
+  ),
+];
+import {
+  collectAndSelect,
+  finishAfterScript,
+  packageAndPublish,
+  renderSucceeds,
+  requestEpisode,
+  writeForReview,
+} from "./steps.ts";
 
 it.effect("walking skeleton: 差し戻し1回のあと承認され、公開まで進む", () => {
   const { story, notifier } = makeStory();
@@ -2110,6 +2174,91 @@ it.effect("ゲート OFF なら、台本はレビューを経ずに確定する"
     ...finishAfterScript(),
   );
 });
+
+it.effect("公開の直前に却下されたら、Channel.publish を呼ばずに終わる", () => {
+  const { story, notifier } = makeStory();
+  return story(
+    ...requestEpisode(settings({ gate: false })),
+    ...collectAndSelect(),
+    ...throughResolveVisuals(),
+    ...renderSucceeds(1, 1),
+    // package の実行中に却下される。中断は Saga の次の待ちまで届かない。
+    Story.call(Studio.package, { runId: RUN }),
+    Story.when(new RejectEpisode({ runId: RUN, reason: "内容に誤り", by: "op" })),
+    Story.then(ep, new EpisodeRejected({ attempt: 1, reason: "内容に誤り", by: "op" })),
+    Story.succeed(Studio.package, { artifacts: ART.package }),
+    // 却下済みなので package の記録も BeginPublish も何もしない。Channel.publish は呼ばれず
+    // （呼ばれれば Story が未確認の呼び出しで失敗する）、run は中断で終わる。
+    Story.then(ep),
+    Story.saga(ProduceEpisode, key(1), { _tag: "Interrupted" }),
+  ).pipe(
+    Effect.tap(() =>
+      Effect.sync(() => expect(notifier.sent.map((notice) => notice.kind)).toEqual(["rejected"])),
+    ),
+  );
+});
+
+it.effect(
+  "レンダリングの起動がリトライ後も一時的に失敗したら、次の jobAttempt で起動し直す",
+  () => {
+    const busy = new StageFailure({ reason: "queue full", transient: true });
+    return makeStory().story(
+      ...requestEpisode(settings({ gate: false })),
+      ...collectAndSelect(),
+      ...throughResolveVisuals(),
+      // jobAttempt 1: 起動が3回（初回 + リトライ2回）とも一時的に失敗する。
+      Story.then(
+        ep,
+        new JobStarted({ attempt: 1, job: "render", jobAttempt: 1, deadlineMinutes: 60 }),
+      ),
+      Story.call(Studio.startRender, { runId: RUN, jobAttempt: 1 }),
+      Story.fail(Studio.startRender, busy),
+      Story.call(Studio.startRender, { runId: RUN, jobAttempt: 1 }),
+      Story.fail(Studio.startRender, busy),
+      Story.call(Studio.startRender, { runId: RUN, jobAttempt: 1 }),
+      Story.fail(Studio.startRender, busy),
+      // jobAttempt 2 で起動し直して成功する。
+      ...renderSucceeds(1, 2),
+      ...packageAndPublish(1),
+    );
+  },
+);
+
+it.effect("レンダリングの起動が最大試行回数まで失敗したら、Episode は失敗になる", () => {
+  const busy = new StageFailure({ reason: "queue full", transient: true });
+  const startFailsThrice = (jobAttempt: number) => [
+    Story.then(ep, new JobStarted({ attempt: 1, job: "render", jobAttempt, deadlineMinutes: 60 })),
+    Story.call(Studio.startRender, { runId: RUN, jobAttempt }),
+    Story.fail(Studio.startRender, busy),
+    Story.call(Studio.startRender, { runId: RUN, jobAttempt }),
+    Story.fail(Studio.startRender, busy),
+    Story.call(Studio.startRender, { runId: RUN, jobAttempt }),
+    Story.fail(Studio.startRender, busy),
+  ];
+  const failure = new StageFailure({ reason: "render: start: queue full", transient: false });
+  return makeStory().story(
+    ...requestEpisode(settings({ gate: false, maxAttempts: 2 })),
+    ...collectAndSelect(),
+    ...throughResolveVisuals(),
+    ...startFailsThrice(1),
+    ...startFailsThrice(2),
+    Story.then(ep, new EpisodeFailed({ attempt: 1, stage: "render", reason: failure.reason })),
+    Story.saga(ProduceEpisode, key(1), { _tag: "Rejected", rejection: failure }),
+  );
+});
+
+it.effect("ステージが defect で落ちたら、その内容を失敗の理由に記録する", () =>
+  makeStory().story(
+    ...requestEpisode(settings({ gate: false })),
+    Story.call(Newsroom.collect, { runId: RUN }),
+    Story.die(Newsroom.collect, new Error("socket closed")),
+    Story.then(
+      ep,
+      new EpisodeFailed({ attempt: 1, stage: "collect", reason: "defect: socket closed" }),
+    ),
+    Story.saga(ProduceEpisode, key(1), { _tag: "Died" }),
+  ),
+);
 ```
 
 - [ ] **Step 3: テストが失敗することを確認**
@@ -2122,7 +2271,7 @@ Expected: FAIL（`../src/Episode/ProduceEpisode.saga.ts` が見つからない�
 `packages/core/domain/src/Episode/ProduceEpisode.saga.ts`:
 ```ts
 import * as Domain from "@alchemy.run/domain";
-import type * as Cause from "effect/Cause";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
@@ -2131,6 +2280,7 @@ import { Channel } from "../Production/Channel.external.ts";
 import { Newsroom } from "../Production/Newsroom.external.ts";
 import { StageFailure } from "../Production/StageFailure.rejection.ts";
 import { Studio } from "../Production/Studio.external.ts";
+import { BeginPublish } from "./BeginPublish.command.ts";
 import { Episode } from "./Episode.aggregate.ts";
 import { PackId, RunId, SagaKey } from "./Episode.id.ts";
 import { EpisodeSettings } from "./EpisodeSettings.ts";
@@ -2186,11 +2336,20 @@ export class ProduceEpisode extends Domain.Saga(
 /** run が受け取る値（キーと input）。toLayer は handler の引数に型を付けないので明示する。 */
 type ProduceEpisodeRun = typeof ProduceEpisode.workflow.payloadSchema.Type;
 
+/** Episode に記録する失敗の理由。"interrupted" は中断だけで終わったときに限る。 */
 const reasonOf = (cause: Cause.Cause<unknown>): string => {
-  const failure = cause.reasons.find((reason) => reason._tag === "Fail");
-  const error =
-    failure?._tag === "Fail" ? (failure.error as { readonly _tag?: string }) : undefined;
-  return error?._tag === "StageFailure" ? (error as StageFailure).reason : "interrupted";
+  const failure = cause.reasons.find(Cause.isFailReason);
+  if (failure !== undefined) {
+    const error = failure.error as { readonly _tag?: string };
+    return error?._tag === "StageFailure"
+      ? (error as StageFailure).reason
+      : `failed: ${error?._tag ?? String(failure.error)}`;
+  }
+  const defect = cause.reasons.find(Cause.isDieReason);
+  if (defect !== undefined) {
+    return `defect: ${defect.defect instanceof Error ? defect.defect.message : String(defect.defect)}`;
+  }
+  return "interrupted";
 };
 
 const retryTransient = <A, R>(effect: Effect.Effect<A, StageFailure, R>) =>
@@ -2294,7 +2453,8 @@ export const ProduceEpisodeLive = ProduceEpisode.toLayer(
       if (!done.has("render")) {
         current = "render";
         for (let jobAttempt = 1; ; jobAttempt++) {
-          yield* Activity.make({
+          // 起動がリトライ後も一時的に失敗したら、その試行は失敗として次の jobAttempt に進む。
+          const startFailure = yield* Activity.make({
             name: `render-start#${jobAttempt}`,
             error: StageFailure,
             execute: Effect.gen(function* () {
@@ -2303,8 +2463,16 @@ export const ProduceEpisodeLive = ProduceEpisode.toLayer(
                 studio.startRender({ ...args(), attempt, job: "render", jobAttempt }),
               );
             }),
-          });
-          const result = yield* DurableDeferred.await(jobDeferred("render", jobAttempt));
+          }).pipe(
+            Effect.as(null),
+            Effect.catchTag("StageFailure", (failure) =>
+              failure.transient ? Effect.succeed(failure) : Effect.fail(failure),
+            ),
+          );
+          const result: JobResult =
+            startFailure === null
+              ? yield* DurableDeferred.await(jobDeferred("render", jobAttempt))
+              : { _tag: "Failed", reason: `start: ${startFailure.reason}`, transient: true };
           if (result._tag === "Succeeded") {
             yield* Activity.make({ name: "render", execute: record("render", result.artifacts) });
             acc = { ...acc, ...result.artifacts };
@@ -2330,6 +2498,16 @@ export const ProduceEpisodeLive = ProduceEpisode.toLayer(
         });
         yield* DurableDeferred.await(PublishApproval);
       }
+      // 中断は次の待ちまで届かないので、公開の直前に Episode に確かめる（却下との競合）。
+      const mayPublish = yield* Activity.make({
+        name: "begin-publish",
+        success: Schema.Boolean,
+        execute: episodes
+          .send(new BeginPublish({ runId, attempt }))
+          .pipe(Effect.map((receipt) => receipt.events.some((e) => e._tag === "PublishStarted"))),
+      });
+      // 却下・失敗済みなら Episode はもう終わっている。公開せずに run を終える。
+      if (!mayPublish) return;
       const published = yield* Activity.make({
         name: "publish",
         success: Schema.Struct({ videoIds: Schema.Array(Schema.String) }),
@@ -2603,7 +2781,7 @@ it.effect("モデルの定義に問題がない（Story ランナーが構築で
 - [ ] **Step 7: テストが通ることを確認**
 
 Run: `pnpm --filter @vf/domain test`
-Expected: PASS（27件。Pipeline 2件、Model 1件、更新した Idempotency 7件を含む）
+Expected: PASS（31件。Pipeline 6件（正常系2件、公開直前の却下、レンダリング起動の失敗2件、defect）、Model 1件、更新した Idempotency 7件を含む）
 
 **ここで失敗した場合の判断:**
 - 通知の配列だけが期待と食い違う場合は、Story が並行処理の順序を変えて複数回再生した結果、`notifier.sent` に溜まっている可能性がある。これは Saga のキーの前提とは無関係なので、配列の検証を `toContain` に緩めるか、検証を外して進める。
@@ -3890,6 +4068,8 @@ git commit -m "test(domain): レビューの却下・タイムアウト・上限
 
 **Files:**
 - Test: `packages/core/domain/test/Jobs.story.test.ts`
+
+レンダリングの起動（`Studio.startRender`）がリトライ後も一時的に失敗したときの次の jobAttempt への切り替えと、最大試行回数での失敗は、Task 7 の `Pipeline.story.test.ts` で固定済み。ここでは扱わない。
 
 - [ ] **Step 1: テストを書く**
 

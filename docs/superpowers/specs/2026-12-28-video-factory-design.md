@@ -319,6 +319,7 @@ New → InProgress{stage} ─→ AwaitingReview{revision, candidate} ─┬→ I
 | `ExpireJob` | 予約（JobDeadline） | attempt、job、jobAttempt | `JobFinished`（一時的失敗） | なし |
 | `SubmitForPublish` | Saga | attempt | `PublishApprovalRequested` | なし |
 | `ApprovePublish` | 運用者 | by | `PublishApproved` | `NotAwaitingPublish` |
+| `BeginPublish` | Saga | attempt | `PublishStarted` | なし（進行中でない、別の試行、公開が未承認なら何もしない。Saga は `PublishStarted` が出たときだけ公開する） |
 | `RecordPublished` | Saga | attempt、videoIds | `EpisodePublished` | なし（公開済みなら無視） |
 | `MarkFailed` | Saga の finalizer | attempt、stage、reason | `EpisodeFailed` | なし（終端や別の試行なら無視） |
 | `RetryEpisode` | 運用者 | fromStage?（省略時は失敗したステージ） | `EpisodeRetried`（attempt + 1、再利用するステージ付き） | `NotFailed` |
