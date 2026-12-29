@@ -3,7 +3,7 @@ import { ClaudeWriter } from "@vf/adapters/Claude/ClaudeWriter";
 import { ContentNewsroom } from "@vf/adapters/ContentNewsroom";
 import { FetchHttp } from "@vf/adapters/FetchHttp";
 import * as Layer from "effect/Layer";
-import { PackRegistryLive } from "../packs.ts";
+import { PackRegistryLive } from "../pipeline/packs.ts";
 import { SourcePluginsLive } from "./sourcePlugins.ts";
 import { StubChannel, StubStudio } from "./StubStages.ts";
 

@@ -4,8 +4,8 @@ import { GenrePack } from "@vf/domain/Pack/GenrePack";
 import { PdfIndexOptions } from "@vf/source-html-pdf-index/pdfIndex";
 import { RssOptions } from "@vf/source-rss/rss";
 import * as Schema from "effect/Schema";
-import { sourcePlugins } from "../src/outbound/sourcePlugins.ts";
-import { packs } from "../src/packs.ts";
+import { sourcePlugins } from "../../src/outbound/sourcePlugins.ts";
+import { packs } from "../../src/pipeline/packs.ts";
 
 describe("packs", () => {
   it.each(packs.map((pack) => [pack.id, pack] as const))(

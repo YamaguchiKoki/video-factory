@@ -37,7 +37,7 @@ JOB_TOKEN_SECRET=... ACCESS_ALLOWED_EMAIL=... ANTHROPIC_API_KEY=... pnpm run dep
 - E2E の途中で配備し直すときは、`JOB_TOKEN_SECRET` を同じ値のままにする。変えると、stub がログに出したトークンが無効になる。
 - 初回の配備は、alchemy の状態ストアを作った直後に `State store request failed (DecodeError, HTTP 404)` で止まることがある。反映待ちなので、少し待ってやり直せば通る。
 - 配備した dev では、weekday の cron が毎日 Claude の Opus（effort high、FX Wave の PDF 付き）を呼ぶ。費用が出るので、使わない期間は止める。
-  止めるには、`apps/pipeline/src/PipelineWorker.ts` の `Cloudflare.Workers.cron(...)` を外して配備し直すか、`pnpm exec alchemy destroy --stage dev` で stage ごと消す。
+  止めるには、`apps/pipeline/src/PipelineWorker.ts` の `yield* registerCron`（中身は `apps/pipeline/src/start/cron.ts` の `Cloudflare.Workers.cron(...)`）を外して配備し直すか、`pnpm exec alchemy destroy --stage dev` で stage ごと消す。
   Anthropic の Console で、キーに使用量の上限を付けておくとよい。
 - 台本の1回の write（Activity `script#n`）は、構成1回 + 本文を最大 `maxLintRetries + 1` 回（fx-daily は3回）、いずれも Opus を呼ぶ。
   各呼び出しは構造化出力の検証に失敗すると送り直す（既定で計2回まで試す）。さらに一時的な失敗なら Saga の `retryTransient` が write 全体を

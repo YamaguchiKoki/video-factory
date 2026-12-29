@@ -11,7 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
-import { JobSecret } from "../../src/jobs/JobSecret.ts";
+import { JobSecret } from "../../src/inbound/jobs/JobSecret.ts";
 import { StubStageNotAllowed, StubStages, stubsAllowedOn } from "../../src/outbound/StubStages.ts";
 
 const SECRET = "test-secret-0123456789abcdefghijklmnop";

@@ -5,7 +5,7 @@ import {
   windowBefore,
 } from "@vf/domain/Schedule/planEpisodeStart";
 import type { RequestInput } from "./cron.ts";
-import { findPack } from "../packs.ts";
+import { findPack } from "../pipeline/packs.ts";
 
 /** 手動起動の依頼。設定（レビューのゲートなど）は受け取らず、パックの値を使う。 */
 export interface ManualStart {

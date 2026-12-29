@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as OpenApi from "effect/http-api/OpenApi";
-import { PipelineApi } from "../../src/operator/OperatorHttp.ts";
+import { PipelineApi } from "../../../src/inbound/operator/OperatorHttp.ts";
 
 const spec = OpenApi.fromApi(PipelineApi);
 const paths = Object.keys(spec.paths);

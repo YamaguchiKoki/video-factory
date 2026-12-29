@@ -1,7 +1,10 @@
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import { OperatorApi } from "@vf/domain/api/OperatorApi.api";
 import type { RequestEpisode } from "@vf/domain/Episode/commands/RequestEpisode.command";
 import type { GenrePack } from "@vf/domain/Pack/GenrePack";
 import { planEpisodeStart } from "@vf/domain/Schedule/planEpisodeStart";
 import * as Effect from "effect/Effect";
+import { packs as registeredPacks } from "../pipeline/packs.ts";
 
 export type RequestInput = ConstructorParameters<typeof RequestEpisode>[0];
 
@@ -41,3 +44,24 @@ export const requestPlanned = <E, R>(
       ),
     { discard: true },
   );
+
+/**
+ * 30分おき: 開始すべき Episode を起動する（同じ runId は AlreadyRequested で冪等）。
+ * Worker の init の中で yield する。alchemy の listen は登録時の context を捕まえて各回の実行に
+ * 渡すので、init に provide した PipelineLive の Model.Internals を in-process のクライアントが使える。
+ */
+export const registerCron = Cloudflare.Workers.cron("*/30 * * * *", (controller) =>
+  Effect.gen(function* () {
+    const client = yield* OperatorApi.clientInProcess;
+    // パックごとに計画と送信の失敗を受け止め、1つの失敗で残りのパックを飛ばさない。
+    yield* requestPlanned(new Date(controller.scheduledTime), registeredPacks, (input) =>
+      client.RequestEpisode(input).pipe(
+        Effect.tap(() => Effect.logInfo(`requested ${input.runId}`)),
+        Effect.catchTag("AlreadyRequested", () => Effect.void),
+      ),
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.catchCause((cause) => Effect.logError("cron failed", cause)),
+  ),
+);
