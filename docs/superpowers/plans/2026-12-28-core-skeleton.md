@@ -3901,7 +3901,7 @@ describe("manualRequest", () => {
 });
 ```
 
-`apps/pipeline/test/jobs/JobSecret.test.ts`:
+`apps/pipeline/test/inbound/jobs/JobSecret.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -3936,7 +3936,7 @@ describe("JobTokenSecret", () => {
 });
 ```
 
-`apps/pipeline/test/operator/AccessAuth.test.ts`:
+`apps/pipeline/test/inbound/operator/AccessAuth.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -4614,7 +4614,7 @@ git commit -m "feat(pipeline): パックのレジストリ、cron と手動起�
 **Files:**
 - Create: `apps/pipeline/src/inbound/operator/OperatorHttp.ts`, `src/JobCallback.ts`, `src/route.ts`, `src/PipelineWorker.ts`, `alchemy.run.ts`, `tsconfig.stack.json`
 - Modify: `package.json`, `.node-version`
-- Test: `apps/pipeline/test/operator/OperatorHttp.test.ts`, `apps/pipeline/test/jobs/JobCallback.test.ts`, `apps/pipeline/test/route.test.ts`
+- Test: `apps/pipeline/test/inbound/operator/OperatorHttp.test.ts`, `apps/pipeline/test/inbound/jobs/JobCallback.test.ts`, `apps/pipeline/test/inbound/route.test.ts`
 
 この Task は alchemy の Worker API に強く依存する。`packages/domain/skills/alchemy-domain/references/hosting.md` の `BankWorker` と「Plain HTTP and OpenAPI」の節、`website/src/content/docs/cloudflare/messaging/cron.mdx` を開いたうえで書くこと。
 
@@ -4626,7 +4626,7 @@ git commit -m "feat(pipeline): パックのレジストリ、cron と手動起�
 
 - [ ] **Step 1: 失敗するテストを書く**
 
-`apps/pipeline/test/operator/OperatorHttp.test.ts`:
+`apps/pipeline/test/inbound/operator/OperatorHttp.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import * as OpenApi from "effect/http-api/OpenApi";
@@ -4662,7 +4662,7 @@ describe("PipelineApi", () => {
 });
 ```
 
-`apps/pipeline/test/jobs/JobCallback.test.ts`:
+`apps/pipeline/test/inbound/jobs/JobCallback.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import { signJobToken } from "@vf/adapters/JobToken";
@@ -4779,7 +4779,7 @@ describe("handleJobCallback", () => {
 });
 ```
 
-`apps/pipeline/test/route.test.ts`:
+`apps/pipeline/test/inbound/route.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import { route } from "../src/route.ts";
