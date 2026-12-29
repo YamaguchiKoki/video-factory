@@ -100,3 +100,15 @@ pnpm dev          # alchemy dev（ローカル）
 ```
 
 配備と E2E の手順は [docs/runbooks/dev-e2e.md](docs/runbooks/dev-e2e.md) を参照。
+
+## 運用
+
+### 完全自動で投稿する
+
+既定では、台本のレビュー（と、パックが求めれば公開の承認）を人が行う。配備時に `AUTO_PUBLISH=true` を渡すと、cron と手動の起動の両方で、レビューと公開承認のゲートを外して Episode を始める（パックの他の設定はそのまま）。未設定か `false` なら既定どおり、それ以外の値は配備の plan で設定エラーになる。
+
+```
+AUTO_PUBLISH=true JOB_TOKEN_SECRET=... ACCESS_ALLOWED_EMAIL=... ANTHROPIC_API_KEY=... pnpm run deploy --stage dev --yes
+```
+
+on か off かは Worker の起動時に info ログ（`auto publish is on` / `off`）で出る。いまは Studio と Channel が stub なので、on にしても実際には何も投稿されない。

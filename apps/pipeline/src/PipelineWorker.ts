@@ -7,6 +7,7 @@ import { makeFetch } from "./inbound/fetch.ts";
 import { JobSecret } from "./inbound/jobs/JobSecret.ts";
 import { AllowedOperator } from "./inbound/operator/AccessAuth.ts";
 import { PipelineLive } from "./pipeline/PipelineLive.ts";
+import { AutoPublish } from "./start/autoPublish.ts";
 import { registerCron } from "./start/cron.ts";
 
 export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
@@ -22,12 +23,19 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
     // 誤った値は設定エラーにして、配備の時点で止める。ANTHROPIC_API_KEY は末尾の PipelineLive が読む。
     const jobSecret = yield* JobSecret;
     const allowedOperator = yield* AllowedOperator;
+    // AUTO_PUBLISH=true なら、cron と手動の起動でレビューと公開承認のゲートを外す（start/autoPublish.ts）。
+    const autoPublish = yield* AutoPublish;
+    yield* Effect.logInfo(
+      autoPublish
+        ? "auto publish is on: review and publish gates are skipped"
+        : "auto publish is off: pack settings are used",
+    );
     // fetch は PipelineLive の範囲の外で動くので、ホストしたモデルのサービスだけを渡す（inbound/fetch.ts）。
     const hosted = Context.make(Model.Internals, yield* Model.Internals);
 
     // cron の handler は init の中で登録する（登録時の context を各回の実行に使う）。
-    yield* registerCron;
+    yield* registerCron({ autoPublish });
 
-    return { fetch: yield* makeFetch({ jobSecret, allowedOperator, hosted }) };
+    return { fetch: yield* makeFetch({ jobSecret, allowedOperator, autoPublish, hosted }) };
   }).pipe(Effect.provide(Layer.mergeAll(PipelineLive, Cloudflare.Workers.CronEventSourceLive))),
 ) {}

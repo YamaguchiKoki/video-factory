@@ -162,6 +162,7 @@ GenrePack {
 - 手動起動では取引日を指定できる。`window` と `settings` は常にパックから導き、クライアントは上書きできない（§6.2）。
 - `review.onTimeout` の既定は `reject`（誤情報の自動公開を防ぐ）。`approve` も設定できる。
 - `settings` は `RequestEpisode` の入力としてそのまま Episode に渡る（domain はパックのレジストリを参照しない）。
+- Worker の環境変数 `AUTO_PUBLISH=true` は、起動時（cron と手動の両方）に `review.gate` と `publishGate` を `false` に上書きする（完全自動。他の設定はパックのまま）。上書きは Worker の環境からだけ行い、クライアントからは受け取らない。未設定か `false` ならパックの値を使う。
 
 ### 4.2 ソースの役割（role）
 

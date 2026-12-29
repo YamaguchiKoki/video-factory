@@ -9,6 +9,7 @@ import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as OpenApi from "effect/http-api/OpenApi";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import type { StartOptions } from "../../start/autoPublish.ts";
 import { manualRequest } from "../../start/manualStart.ts";
 
 /**
@@ -68,36 +69,39 @@ export class PipelineApi extends HttpApi.make("PipelineApi")
   .add(Episodes)
   .prefix("/api") {}
 
-export const EpisodesLive = HttpApiBuilder.group(PipelineApi, "Episodes", (handlers) =>
-  handlers.handle(
-    "StartEpisode",
-    Effect.fn(function* ({ payload }) {
-      const now = new Date(yield* Clock.currentTimeMillis);
-      const result = manualRequest(now, payload);
-      switch (result._tag) {
-        case "UnknownPack":
-          return yield* new UnknownPack({ packId: result.packId });
-        case "InvalidTradingDate":
-          return yield* new InvalidTradingDate({ reason: result.reason });
-        case "Request":
-          break;
-      }
-      const { input } = result;
-      const operator = yield* OperatorApi.clientInProcess;
-      yield* operator.RequestEpisode(input).pipe(
-        Effect.catchTag("AlreadyRequested", () => new AlreadyStarted({ runId: input.runId })),
-        // 宣言していない失敗（in-process の転送エラーなど）は defect にする。
-        Effect.catchIf(
-          (error): error is Exclude<typeof error, AlreadyStarted> =>
-            !(error instanceof AlreadyStarted),
-          Effect.die,
-        ),
-      );
-      yield* Effect.logInfo(`manual start requested ${input.runId}`);
-      return { runId: input.runId };
-    }, Effect.scoped),
-  ),
-);
+/** 手動起動の handler。`options` は init で読んだ値で、クライアントからは受け取らない。 */
+export const episodesLive = (options: StartOptions) =>
+  HttpApiBuilder.group(PipelineApi, "Episodes", (handlers) =>
+    handlers.handle(
+      "StartEpisode",
+      Effect.fn(function* ({ payload }) {
+        const now = new Date(yield* Clock.currentTimeMillis);
+        const result = manualRequest(now, payload, options);
+        switch (result._tag) {
+          case "UnknownPack":
+            return yield* new UnknownPack({ packId: result.packId });
+          case "InvalidTradingDate":
+            return yield* new InvalidTradingDate({ reason: result.reason });
+          case "Request":
+            break;
+        }
+        const { input } = result;
+        const operator = yield* OperatorApi.clientInProcess;
+        yield* operator.RequestEpisode(input).pipe(
+          Effect.catchTag("AlreadyRequested", () => new AlreadyStarted({ runId: input.runId })),
+          // 宣言していない失敗（in-process の転送エラーなど）は defect にする。
+          Effect.catchIf(
+            (error): error is Exclude<typeof error, AlreadyStarted> =>
+              !(error instanceof AlreadyStarted),
+            Effect.die,
+          ),
+        );
+        yield* Effect.logInfo(`manual start requested ${input.runId}`);
+        return { runId: input.runId };
+      }, Effect.scoped),
+    ),
+  );
 
 /** `/api` 以下の全エンドポイントの handlers。 */
-export const PipelineApiLive = Layer.mergeAll(OperatorHttp.layerFor(PipelineApi), EpisodesLive);
+export const pipelineApiLive = (options: StartOptions) =>
+  Layer.mergeAll(OperatorHttp.layerFor(PipelineApi), episodesLive(options));

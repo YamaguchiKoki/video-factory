@@ -13,7 +13,7 @@ import * as Layer from "effect/Layer";
 import type * as Redacted from "effect/Redacted";
 import { handleJobCallback } from "./jobs/JobCallback.ts";
 import { operatorOf } from "./operator/AccessAuth.ts";
-import { PipelineApi, PipelineApiLive } from "./operator/OperatorHttp.ts";
+import { PipelineApi, pipelineApiLive } from "./operator/OperatorHttp.ts";
 import { route } from "./route.ts";
 
 export interface FetchOptions {
@@ -21,6 +21,8 @@ export interface FetchOptions {
   readonly jobSecret: Redacted.Redacted<string>;
   /** init で読んだ運用 API を使ってよい人（AllowedOperator）。 */
   readonly allowedOperator: string;
+  /** init で読んだ完全自動の投稿の on / off（AutoPublish）。手動起動の設定に使う。 */
+  readonly autoPublish: boolean;
   /**
    * ホストしたモデルのサービスだけを入れた context。
    * fetch は init の返り値で、alchemy が init を評価し終えた後、PipelineLive を provide した範囲の
@@ -35,13 +37,13 @@ export interface FetchOptions {
  * Worker の fetch。init の中で1度だけ評価し、運用 API の app もここで1度だけ組み立てる。
  * 行き先は {@link route} で決める: ジョブのコールバック（Access の外）と運用 API（Access の背後）。
  */
-export const makeFetch = ({ jobSecret, allowedOperator, hosted }: FetchOptions) =>
+export const makeFetch = ({ jobSecret, allowedOperator, autoPublish, hosted }: FetchOptions) =>
   Effect.gen(function* () {
     // 運用 API（domain の Api の一部と手動起動）。OpenAPI も Access の背後に置く。
     const operatorApp = yield* HttpApiBuilder.layer(PipelineApi, {
       openapiPath: "/api/openapi.json",
     }).pipe(
-      Layer.provide(PipelineApiLive),
+      Layer.provide(pipelineApiLive({ autoPublish })),
       Layer.provide([HttpPlatform.layer, Etag.layer]),
       HttpRouter.toHttpEffect,
     );
