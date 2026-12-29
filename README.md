@@ -26,6 +26,31 @@ FX ニュースの解説動画を、平日ごとに自動で作る YouTube 向�
 | Cloudflare Access      | `/api` とレビュー UI を許可した 1 人だけに開ける。`/jobs/callback` は署名トークンで守る                                      |
 | 外部                   | ニュース源（RSS、FX Wave の PDF）、Claude API（台本）、Google Cloud TTS（音声）、YouTube Data API（予約投稿）、Slack（通知） |
 
+## Episode の状態遷移
+
+ProduceEpisode Saga は `collect → select → script → voice → resolveVisuals → render → package → publish` の順に進み、
+その進捗を Episode 集約が状態として持つ。状態は Episode だけが変え、Saga・運用者・期限（Policy）はコマンドを送る。
+
+| 現在                          | コマンド（送り手）                                     | 次                                          | 補足                                                              |
+| ----------------------------- | ------------------------------------------------------ | ------------------------------------------- | ----------------------------------------------------------------- |
+| New                           | `RequestEpisode`（cron・手動）                         | InProgress（collect）                       | Saga を起動する                                                   |
+| InProgress                    | `RecordStageCompleted`（Saga）                         | InProgress（次のステージ）                  | 成果物を `completed` に記録する                                   |
+| InProgress（script）          | `SubmitForReview`（Saga）                              | AwaitingReview                              | レビューゲートが ON のとき。期限を予約する                        |
+| AwaitingReview                | `ApproveScript`（運用者）                              | InProgress（script）                        | Saga に承認を伝え、voice へ進む                                   |
+| AwaitingReview                | `RequestRevision`（運用者）                            | InProgress（script、revision + 1）          | Saga が書き直す。上限は `maxRevisions`                            |
+| AwaitingReview                | `ExpireReview`（期限）                                 | InProgress（script）または Rejected         | `onTimeout` が approve か reject か                               |
+| InProgress（render）          | `StartJob`（Saga）                                     | InProgress（ジョブ実行中）                  | 期限を予約する                                                    |
+| InProgress（render）          | `RecordJobResult`（コールバック）・`ExpireJob`（期限） | InProgress                                  | 結果を Saga に伝える。一時的な失敗は `maxAttempts` まで起動し直す |
+| InProgress（publish）         | `SubmitForPublish`（Saga）                             | AwaitingPublish                             | 公開ゲートが ON のとき                                            |
+| AwaitingPublish               | `ApprovePublish`（運用者）                             | InProgress（publish）                       |                                                                   |
+| InProgress（publish）         | `BeginPublish` → `RecordPublished`（Saga）             | **Published**                               | 公開の直前に、却下されていないかを確かめる                        |
+| InProgress・Awaiting\*        | `MarkFailed`（Saga）                                   | Failed（ステージ）                          | 一時的な失敗のリトライを使い切ったとき                            |
+| Failed                        | `RetryEpisode`（運用者）                               | InProgress（再開するステージ）、attempt + 1 | 新しい Saga を起動し、それより前の成果物を使い回す                |
+| New・Published・Rejected 以外 | `RejectEpisode`（運用者）                              | **Rejected**                                | Saga を中断する                                                   |
+
+- 終状態は Published と Rejected。Failed から出られるのは `RetryEpisode` と `RejectEpisode` だけ。
+- 古い attempt・revision・jobAttempt のコマンドや、再実行で重複したコマンドは、何もせずに無視する（冪等）。
+
 ## ディレクトリ構成
 
 ```
