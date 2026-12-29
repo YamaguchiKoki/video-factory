@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { route } from "../src/route.ts";
+import { route } from "../../src/inbound/route.ts";
 
 describe("route", () => {
   it("/api とその下は運用 API", () => {

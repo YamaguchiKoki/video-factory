@@ -9,11 +9,11 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import { JobSecret } from "../jobs/JobSecret.ts";
+import { JobSecret } from "../inbound/jobs/JobSecret.ts";
 
 /**
  * stub を配線してよい stage か。`dev`（Task 13 の配備）と、`alchemy dev` の既定 `dev_${USER}` だけ。
- * 本物のアダプタ（サブプロジェクト2〜5）に置き換えるまで、ほかの stage への配備は alchemy.run.ts で止める。
+ * Studio と Channel の本物のアダプタ（サブプロジェクト3〜5）に置き換えるまで、ほかの stage への配備は alchemy.run.ts で止める。
  */
 export const stubsAllowedOn = (stage: string): boolean =>
   stage === "dev" || stage.startsWith("dev_");
@@ -25,7 +25,7 @@ export class StubStageNotAllowed extends Data.TaggedError("StubStageNotAllowed")
   readonly [UserFacingError] = true;
   override get message(): string {
     return (
-      `stage "${this.stage}" への配備は止めている: pipeline はまだ stub のステージを配線している。` +
+      `stage "${this.stage}" への配備は止めている: pipeline はまだ Studio と Channel に stub のステージを配線している。` +
       "dev（--stage dev、または alchemy dev の既定 dev_${USER}）だけに配備できる。"
     );
   }

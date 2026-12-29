@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xml:base="https://blog.example.org/">
+  <channel>
+    <title>Example Blog</title>
+    <item>
+      <title>Dollar slides as yields fall</title>
+      <link>https://blog.example.org/markets/dollar-slides</link>
+      <description>&lt;span property="schema:name"&gt;Dollar slides&lt;/span&gt;&lt;p&gt;Yields &amp;amp; the dollar fell.&lt;/p&gt;</description>
+      <pubDate>Mon, 28 Dec 2026 15:45:00 +0000</pubDate>
+      <guid isPermaLink="false">12345 at https://blog.example.org</guid>
+    </item>
+  </channel>
+</rss>

@@ -3,7 +3,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Redacted from "effect/Redacted";
-import { JobTokenSecret } from "../../src/jobs/JobSecret.ts";
+import { JobTokenSecret } from "../../../src/inbound/jobs/JobSecret.ts";
 
 const read = (env: Record<string, string>) => JobTokenSecret.parse(ConfigProvider.fromUnknown(env));
 

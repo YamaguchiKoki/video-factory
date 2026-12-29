@@ -99,7 +99,7 @@ Saga はジョブからの完了 signal を `DurableDeferred` で待つ。20〜4
 | `Renderer` | タイムラインから mp4 を生成する | `apps/renderer`（Remotion on Containers） |
 | `Thumbnailer` | 背景 + テキスト合成でサムネイルを生成する | renderer の静止画出力 |
 | `Publisher` | 予約投稿・非公開化 | YouTube Data API |
-| `Notifier` | レビュー待ち・失敗・公開完了の通知 | Discord Webhook（仮定） |
+| `Notifier` | レビュー待ち・失敗・公開完了の通知 | Slack（Incoming Webhook） |
 | `ArtifactStore` | 成果物の保存・取得 | R2 |
 
 **domain から見たポート:** Saga が直接呼ぶのは、ステージ単位の ExternalSystem 3つ（`Newsroom`: collect / select / write、`Studio`: narrate / resolveVisuals / startRender / package、`Channel`: publish）と、Context.Service ポートの `Notifier` だけ。上表の部品ポート（NewsSource、SignalProvider、Writer など）は、これらのアダプタの内側で組み合わせる。`ArtifactStore` もアダプタ側（`core/adapters`）のポートで、domain は R2 キーの対応（ArtifactMap）だけを扱う。失敗は `StageFailure { reason, transient }` で返し、transient ならステップ内でリトライする。
@@ -113,7 +113,7 @@ Saga はジョブからの完了 signal を `DurableDeferred` で待つ。20〜4
 | R2 | 成果物（`runs/{runId}/...`）、TTS キャッシュ、市場データキャッシュ |
 | Containers（`apps/renderer`） | `/render`（Remotion）、暫定の `/resolve`（Node 依存のビジュアル解決） |
 | Cron Triggers | パックの schedule による起動 |
-| Secrets | `JOB_TOKEN_SECRET`（ジョブのコールバック用トークンの HMAC 鍵）。サブプロジェクト2以降で Anthropic / Google / YouTube OAuth リフレッシュトークン / Discord Webhook を追加する |
+| Secrets | `JOB_TOKEN_SECRET`（ジョブのコールバック用トークンの HMAC 鍵）。`ANTHROPIC_API_KEY`（サブプロジェクト2から）。サブプロジェクト3以降で Google / YouTube OAuth リフレッシュトークン / Slack Webhook URL を追加する |
 | Access | スタックが2つの Access アプリケーションを作る。Worker 全体（workers.dev とプレビュー URL）を守るもの（許可するメールアドレスは配備時の環境変数 `ACCESS_ALLOWED_EMAIL`）と、`/jobs/callback` だけを通す bypass。Worker は Access が通したリクエストに付く `ctx.access` から操作者のメールアドレスを得て、同じ `ACCESS_ALLOWED_EMAIL` と照合する（別の Access アプリケーションに通されても、許可した人しか使えない）。Zero Trust の組織（チームドメイン）はアカウントに1つで変更できないため、スタックでは管理しない |
 
 Containers の上限（2026-12 時点）: 定義済み最大 `standard-4`（4 vCPU / 12 GiB / 20 GB）、カスタムで最大 8 vCPU / 24 GiB / 40 GB。
@@ -144,7 +144,7 @@ GenrePack {
     publishGate: false,
     render: { deadlineMinutes: 60, maxAttempts: 2 },
   },
-  publish: { youtube: { channel, privacy, publishAt: "08:30 Asia/Tokyo", lateMargin: "10m" }, thumbnailStyle, descriptionTemplate },
+  publish: { youtube: { channel, privacy, publishAt: "08:00 Asia/Tokyo", lateMargin: "10m" }, thumbnailStyle, descriptionTemplate },
 }
 ```
 
@@ -158,10 +158,12 @@ GenrePack {
 - 対象は NY の月〜金セッション。JST では火〜土の朝に実行される。
 - 想定タイムライン（冬時間）: 07:30 JST 開始 → Collect〜Script 約10分 → レビュー最大2時間 → Voice〜Render 約45分。
 - 公開予約時刻 = max(`publishAt`, 完成時刻 + `lateMargin`)。予定より遅れた場合も公開はするが、Notifier で遅延を通知する。
+- fx-daily の `publishAt` は 08:00 JST。夏時間は 06:30 開始で間に合う。冬時間は 07:30 開始のため、完全自動でも 08:35 前後の公開になる見込みで、この遅れは許容する（2026-12-29 決定）。
 
 - 手動起動では取引日を指定できる。`window` と `settings` は常にパックから導き、クライアントは上書きできない（§6.2）。
 - `review.onTimeout` の既定は `reject`（誤情報の自動公開を防ぐ）。`approve` も設定できる。
 - `settings` は `RequestEpisode` の入力としてそのまま Episode に渡る（domain はパックのレジストリを参照しない）。
+- Worker の環境変数 `AUTO_PUBLISH=true` は、起動時（cron と手動の両方）に `review.gate` と `publishGate` を `false` に上書きする（完全自動。他の設定はパックのまま）。上書きは Worker の環境からだけ行い、クライアントからは受け取らない。未設定か `false` ならパックの値を使う。
 
 ### 4.2 ソースの役割（role）
 
@@ -362,7 +364,7 @@ Policy は集約の状態を読めないため、イベントに必要な値（a
 ### 6.5 ジャンルパックの読み込み
 
 - ジャンルパックは `apps/pipeline` が静的に import し、`packId` をキーにしたレジストリに登録する（実行時の動的ロードはしない）。
-- マニフェストはスキーマ（`GenrePack`。タイムゾーンは Intl.DateTimeFormat が受け付けるものに限る）で検証し、テスト（`apps/pipeline/test/packs.test.ts`）で全パックの検証と id の一意性を確かめる。マニフェストが参照するプラグインの Layer が揃っていない場合は型エラーにする。
+- マニフェストはスキーマ（`GenrePack`。タイムゾーンは Intl.DateTimeFormat が受け付けるものに限る）で検証し、テスト（`apps/pipeline/test/pipeline/packs.test.ts`）で全パックの検証と id の一意性を確かめる。マニフェストが参照するプラグインの Layer が揃っていない場合は型エラーにする。
 - パックに有効なビジュアル種別から、台本スキーマ（判別共用体）をパックごとに生成する。
 
 ## 7. リポジトリ構成
@@ -376,7 +378,7 @@ packages/
   core/
     domain/                   Episode、Saga、ポート、番組フォーマット、
                               純粋ロジック（スコアリング、紐づけ、ScriptLint、タイムライン構築）
-    adapters/                 ジャンル非依存の Layer：Claude、Google TTS、YouTube、R2、Discord
+    adapters/                 ジャンル非依存の Layer：Claude、Google TTS、YouTube、R2、Slack
   plugins/                    ジャンル横断で再利用する部品（部品ごとに1パッケージ）
     source-rss/
     source-html-pdf-index/
@@ -424,7 +426,9 @@ alchemy.run.ts                スタック定義（stage: dev / prod。stub を�
 
 1. **Containers 上の Remotion レンダリング**: 15分・1080p の所要時間と安定性。1ジョブの最大実行時間はドキュメントに記載がないため実測する。不可なら Renderer を Cloudflare 外の実装に差し替える。
 2. **`dukascopy-node` の workerd 動作**: 動作すれば `/resolve` を `apps/pipeline` に移す。
+   - **結果（2026-12-29）**: dukascopy の datafeed は普通の取得に 429 を返す。値動きのデータの提供元は未定（サブプロジェクト2の spec §1.1）。
 3. **investingLive RSS の取得条件**: ルートの `/feed` は 403。カテゴリ別フィード（`/feed/news/` 等）と UA の条件を確認する。
+   - **結果（2026-12-29）**: 取得できた。詳細はサブプロジェクト2の spec §1.2。
 4. **alchemy v2 beta の組み合わせ**: Domain（集約 + Saga + DurableDeferred）、R2、Cron、Access を1スタックで動かせること（サブプロジェクト1で実施。ジョブのコールバックは手動で送って確かめる）。Containers の起動とコールバックはサブプロジェクト4で確かめる。
    - **結果（2026-12-29）**: dev で、手動開始 → レビュー待ち → 承認 → ジョブのコールバック → 公開まで通った（手順と結果は `docs/runbooks/dev-e2e.md`）。Access は、パス単位（`/api`）でも Worker 単位でも workers.dev で効き、パス単位の bypass が Worker 単位の保護より優先されることを確かめた。R2 の成果物の目視と、cron による自動開始は未確認。
 5. **YouTube Data API の制約**: 未監査プロジェクトからのアップロードの公開範囲制限と監査手続き、API でのコメント固定の可否、カスタムサムネイルの要件（チャンネルの確認状態）を公式ドキュメントで確認する。
@@ -442,4 +446,4 @@ alchemy.run.ts                スタック定義（stage: dev / prod。stub を�
 2. **コンテンツ**: Collect → Select → Script（`source-*`、`signal-fx-price-move`、ScriptLint、Writer アダプタ）、レビュー UI、spike 3
 3. **音声**: Narrator アダプタ、キャッシュ、タイミング確定
 4. **映像**: ResolveVisuals、`visual-*`、タイムライン構築、`apps/renderer`、ショート、spike 1・2、spike 4 の Containers 部分
-5. **配信**: Package（メタデータ、サムネイル）、Publisher、Notifier（Discord）、spike 5。PublishGate の仕組み自体はサブプロジェクト1で作る
+5. **配信**: Package（メタデータ、サムネイル）、Publisher、Notifier（Slack）、spike 5。PublishGate の仕組み自体はサブプロジェクト1で作る

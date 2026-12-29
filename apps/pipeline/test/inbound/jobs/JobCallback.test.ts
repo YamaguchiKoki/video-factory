@@ -2,7 +2,10 @@ import { describe, expect, it } from "@effect/vitest";
 import { signJobToken } from "@vf/adapters/JobToken";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
-import { handleJobCallback, type RecordJobResultInput } from "../../src/jobs/JobCallback.ts";
+import {
+  handleJobCallback,
+  type RecordJobResultInput,
+} from "../../../src/inbound/jobs/JobCallback.ts";
 
 const SECRET = Redacted.make("test-secret-0123456789abcdefghijklmnop");
 const NOW = 1_900_000_000;

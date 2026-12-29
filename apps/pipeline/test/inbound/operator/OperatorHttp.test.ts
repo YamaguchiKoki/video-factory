@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as OpenApi from "effect/http-api/OpenApi";
-import { PipelineApi } from "../../src/operator/OperatorHttp.ts";
+import { PipelineApi } from "../../../src/inbound/operator/OperatorHttp.ts";
 
 const spec = OpenApi.fromApi(PipelineApi);
 const paths = Object.keys(spec.paths);
@@ -10,7 +10,7 @@ describe("PipelineApi", () => {
     expect(paths.some((path) => path.includes("RequestEpisode"))).toBe(false);
   });
 
-  it("運用の操作と手動起動を /api 以下で公開する", () => {
+  it("運用の操作、手動起動、成果物の読み取りを /api 以下で公開する", () => {
     expect(paths).toEqual(
       expect.arrayContaining([
         "/api/ApproveScript",
@@ -20,6 +20,7 @@ describe("PipelineApi", () => {
         "/api/RetryEpisode",
         "/api/EpisodeStatus/{key}",
         "/api/episodes/start",
+        "/api/runs/{runId}/artifacts/{name}",
       ]),
     );
   });

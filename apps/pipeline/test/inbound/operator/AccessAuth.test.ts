@@ -1,7 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
-import { type AccessIdentity, AllowedOperator, operatorOf } from "../../src/operator/AccessAuth.ts";
+import {
+  type AccessIdentity,
+  AllowedOperator,
+  operatorOf,
+} from "../../../src/inbound/operator/AccessAuth.ts";
 
 const ALLOWED = "op@example.com";
 

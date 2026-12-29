@@ -3611,9 +3611,9 @@ git commit -m "feat(genre-fx-daily): FX 日次パックのコア項目を追加"
 
 **Files:**
 - Create: `apps/pipeline/package.json`, `tsconfig.json`, `vitest.config.ts`
-- Create: `apps/pipeline/src/packs.ts`, `src/cron.ts`, `src/manualStart.ts`, `src/JobSecret.ts`, `src/AccessAuth.ts`, `src/R2ArtifactStore.ts`, `src/StubStages.ts`
+- Create: `apps/pipeline/src/pipeline/packs.ts`, `src/cron.ts`, `src/manualStart.ts`, `src/JobSecret.ts`, `src/AccessAuth.ts`, `src/R2ArtifactStore.ts`, `src/StubStages.ts`
 - Modify: `packages/core/domain/src/Schedule/planEpisodeStart.ts`（`sessionCloseOn` / `windowBefore` を追加）
-- Test: `apps/pipeline/test/packs.test.ts`, `cron.test.ts`, `manualStart.test.ts`, `JobSecret.test.ts`, `AccessAuth.test.ts`, `StubStages.test.ts`, `packages/core/domain/test/planEpisodeStart.test.ts`
+- Test: `apps/pipeline/test/pipeline/packs.test.ts`, `cron.test.ts`, `manualStart.test.ts`, `JobSecret.test.ts`, `AccessAuth.test.ts`, `StubStages.test.ts`, `packages/core/domain/test/planEpisodeStart.test.ts`
 
 手動起動はクライアントから settings を受け取らない（運用者がレビューのゲートを外せてしまうため）。パックと取引日だけを受け取り、window はパックのスケジュールから、settings はパックから導く。その計算を `manualStart.ts` に純粋関数として置く。
 
@@ -3792,7 +3792,7 @@ describe("requestPlanned", () => {
 });
 ```
 
-`apps/pipeline/test/packs.test.ts`（全パックを GenrePack で検証し、id の重複が無いことを確かめる。spec §6.5）:
+`apps/pipeline/test/pipeline/packs.test.ts`（全パックを GenrePack で検証し、id の重複が無いことを確かめる。spec §6.5）:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import { GenrePack } from "@vf/domain/Pack/GenrePack";
@@ -3901,7 +3901,7 @@ describe("manualRequest", () => {
 });
 ```
 
-`apps/pipeline/test/jobs/JobSecret.test.ts`:
+`apps/pipeline/test/inbound/jobs/JobSecret.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -3936,7 +3936,7 @@ describe("JobTokenSecret", () => {
 });
 ```
 
-`apps/pipeline/test/operator/AccessAuth.test.ts`:
+`apps/pipeline/test/inbound/operator/AccessAuth.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -4201,7 +4201,7 @@ export const sessionCloseOn = (tradingDate: string, schedule: SessionSchedule): 
 };
 ```
 
-`apps/pipeline/src/packs.ts`:
+`apps/pipeline/src/pipeline/packs.ts`:
 ```ts
 import type { GenrePack } from "@vf/domain/Pack/GenrePack";
 import { fxDaily } from "@vf/genre-fx-daily/fxDaily";
@@ -4335,7 +4335,7 @@ export const manualRequest = (now: Date, start: ManualStart): ManualStartResult 
 };
 ```
 
-`apps/pipeline/src/jobs/JobSecret.ts`:
+`apps/pipeline/src/inbound/jobs/JobSecret.ts`:
 ```ts
 import { MIN_SECRET_BYTES } from "@vf/adapters/JobToken";
 import * as Config from "effect/Config";
@@ -4378,7 +4378,7 @@ export const JobSecretLive = Layer.effect(
 
 注: Worker の初期化（Construction）で読んだ `Config` は、配備時にローカルの環境変数から読まれて Worker に `secret_text` として束縛され、実行時はその束縛から読まれる（`website/src/content/docs/cloudflare/security/secrets-env.mdx`）。長さの検証を `Config` に入れておくと、短い秘密鍵は配備の時点で失敗する。
 
-`apps/pipeline/src/operator/AccessAuth.ts`:
+`apps/pipeline/src/inbound/operator/AccessAuth.ts`:
 ```ts
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -4612,9 +4612,9 @@ git commit -m "feat(pipeline): パックのレジストリ、cron と手動起�
 ### Task 12: Worker とスタック定義
 
 **Files:**
-- Create: `apps/pipeline/src/operator/OperatorHttp.ts`, `src/JobCallback.ts`, `src/route.ts`, `src/PipelineWorker.ts`, `alchemy.run.ts`, `tsconfig.stack.json`
+- Create: `apps/pipeline/src/inbound/operator/OperatorHttp.ts`, `src/JobCallback.ts`, `src/route.ts`, `src/PipelineWorker.ts`, `alchemy.run.ts`, `tsconfig.stack.json`
 - Modify: `package.json`, `.node-version`
-- Test: `apps/pipeline/test/operator/OperatorHttp.test.ts`, `apps/pipeline/test/jobs/JobCallback.test.ts`, `apps/pipeline/test/route.test.ts`
+- Test: `apps/pipeline/test/inbound/operator/OperatorHttp.test.ts`, `apps/pipeline/test/inbound/jobs/JobCallback.test.ts`, `apps/pipeline/test/inbound/route.test.ts`
 
 この Task は alchemy の Worker API に強く依存する。`packages/domain/skills/alchemy-domain/references/hosting.md` の `BankWorker` と「Plain HTTP and OpenAPI」の節、`website/src/content/docs/cloudflare/messaging/cron.mdx` を開いたうえで書くこと。
 
@@ -4626,7 +4626,7 @@ git commit -m "feat(pipeline): パックのレジストリ、cron と手動起�
 
 - [ ] **Step 1: 失敗するテストを書く**
 
-`apps/pipeline/test/operator/OperatorHttp.test.ts`:
+`apps/pipeline/test/inbound/operator/OperatorHttp.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import * as OpenApi from "effect/http-api/OpenApi";
@@ -4662,7 +4662,7 @@ describe("PipelineApi", () => {
 });
 ```
 
-`apps/pipeline/test/jobs/JobCallback.test.ts`:
+`apps/pipeline/test/inbound/jobs/JobCallback.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import { signJobToken } from "@vf/adapters/JobToken";
@@ -4779,7 +4779,7 @@ describe("handleJobCallback", () => {
 });
 ```
 
-`apps/pipeline/test/route.test.ts`:
+`apps/pipeline/test/inbound/route.test.ts`:
 ```ts
 import { describe, expect, it } from "@effect/vitest";
 import { route } from "../src/route.ts";
@@ -4816,7 +4816,7 @@ Expected: FAIL（`../src/OperatorHttp.ts` が見つからない）
 
 - [ ] **Step 2: 運用 API とコールバックを実装**
 
-`apps/pipeline/src/operator/OperatorHttp.ts`:
+`apps/pipeline/src/inbound/operator/OperatorHttp.ts`:
 ```ts
 import * as DomainHttp from "@alchemy.run/domain/Http";
 import { OperatorApi } from "@vf/domain/api/OperatorApi.api";
@@ -4923,7 +4923,7 @@ export const EpisodesLive = HttpApiBuilder.group(PipelineApi, "Episodes", (handl
 export const PipelineApiLive = Layer.mergeAll(OperatorHttp.layerFor(PipelineApi), EpisodesLive);
 ```
 
-`apps/pipeline/src/jobs/JobCallback.ts`:
+`apps/pipeline/src/inbound/jobs/JobCallback.ts`:
 ```ts
 import { verifyJobToken } from "@vf/adapters/JobToken";
 import { RunId } from "@vf/domain/Episode/aggregate/Episode.id";
@@ -5014,7 +5014,7 @@ export const handleJobCallback = <R>(options: JobCallbackOptions<R>) =>
   });
 ```
 
-`apps/pipeline/src/route.ts`:
+`apps/pipeline/src/inbound/route.ts`:
 ```ts
 /** Worker が受けたリクエストの行き先。 */
 export type Route =

@@ -16,6 +16,8 @@ catalog:
   typescript: ~5.9.3
   oxlint: ^1.99.0
   oxfmt: ^0.84.0
+  fast-xml-parser: ^5.12.2
+  "@anthropic-ai/sdk": ^1.25.0
 
 allowBuilds:
   workerd: true

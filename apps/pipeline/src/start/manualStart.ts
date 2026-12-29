@@ -4,10 +4,11 @@ import {
   sessionCloseOn,
   windowBefore,
 } from "@vf/domain/Schedule/planEpisodeStart";
+import { type StartOptions, settingsFor } from "./autoPublish.ts";
 import type { RequestInput } from "./cron.ts";
-import { findPack } from "../packs.ts";
+import { findPack } from "../pipeline/packs.ts";
 
-/** 手動起動の依頼。設定（レビューのゲートなど）は受け取らず、パックの値を使う。 */
+/** 手動起動の依頼。設定（レビューのゲートなど）は受け取らず、パックの値（と Worker の環境）から導く。 */
 export interface ManualStart {
   readonly packId: string;
   /** 対象の取引日 `YYYY-MM-DD`（パックのタイムゾーンの暦日）。省略時は直近のクローズ。 */
@@ -32,9 +33,14 @@ const DAY = 24 * 60 * 60 * 1000;
 
 /**
  * 手動起動の RequestEpisode 入力を作る。window はパックのスケジュールから導き、
- * settings はパックの値を使う（クライアントがゲートを外せないようにするため）。
+ * settings はパックの値を使う（クライアントがゲートを外せないようにするため）。ゲートを外せるのは
+ * Worker の環境（`options`、init で読んだ AUTO_PUBLISH）だけ。
  */
-export const manualRequest = (now: Date, start: ManualStart): ManualStartResult => {
+export const manualRequest = (
+  now: Date,
+  start: ManualStart,
+  options: StartOptions,
+): ManualStartResult => {
   const pack = findPack(start.packId);
   if (pack === undefined) return { _tag: "UnknownPack", packId: start.packId };
 
@@ -63,7 +69,7 @@ export const manualRequest = (now: Date, start: ManualStart): ManualStartResult 
       runId: runIdOf(pack.id, tradingDate),
       packId: pack.id,
       window: windowBefore(closeAt, pack.window.lookbackHours),
-      settings: pack.settings,
+      settings: settingsFor(pack, options),
       trigger: "manual",
     },
   };

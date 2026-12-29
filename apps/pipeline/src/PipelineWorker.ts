@@ -1,39 +1,15 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
-import * as DomainCloudflare from "@alchemy.run/domain/Cloudflare";
 import * as Model from "@alchemy.run/domain/Model";
-import { LogNotifier } from "@vf/adapters/LogNotifier";
-import { JobsApi } from "@vf/domain/api/JobsApi.api";
-import { OperatorApi } from "@vf/domain/api/OperatorApi.api";
-import { VideoFactory, VideoFactoryHandlers } from "@vf/domain/VideoFactory.model";
+import { ArtifactStore } from "@vf/adapters/ArtifactStore";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
-import * as Etag from "effect/http/Etag";
-import * as HttpPlatform from "effect/http/HttpPlatform";
-import * as HttpRouter from "effect/http/HttpRouter";
-import { HttpServerRequest } from "effect/http/HttpServerRequest";
-import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
-import { AllowedOperator, operatorOf } from "./operator/AccessAuth.ts";
-import { requestPlanned } from "./start/cron.ts";
-import { handleJobCallback } from "./jobs/JobCallback.ts";
-import { JobSecret, JobSecretLive } from "./jobs/JobSecret.ts";
-import { packs } from "./packs.ts";
-import { PipelineApi, PipelineApiLive } from "./operator/OperatorHttp.ts";
-import { R2ArtifactStore } from "./outbound/R2ArtifactStore.ts";
-import { route } from "./route.ts";
-import { StubStages } from "./outbound/StubStages.ts";
-
-/**
- * 1つの Layer: Durable Objects でホストしたモデルと、それが要求する全アダプタ。
- * ジョブの秘密鍵は1度だけ読み、stub のレンダラ（署名）と Worker（検証）で共有する。
- */
-const PipelineLive = VideoFactory.layer(VideoFactoryHandlers).pipe(
-  Layer.provide(Layer.mergeAll(StubStages, LogNotifier)),
-  Layer.provide(R2ArtifactStore),
-  Layer.provideMerge(JobSecretLive),
-  Layer.provide(DomainCloudflare.layerDurableObjects()),
-);
+import { makeFetch } from "./inbound/fetch.ts";
+import { JobSecret } from "./inbound/jobs/JobSecret.ts";
+import { AllowedOperator } from "./inbound/operator/AccessAuth.ts";
+import { PipelineLive } from "./pipeline/PipelineLive.ts";
+import { AutoPublish } from "./start/autoPublish.ts";
+import { registerCron } from "./start/cron.ts";
 
 export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
   "PipelineWorker",
@@ -45,86 +21,28 @@ export default class PipelineWorker extends Cloudflare.Worker<PipelineWorker>()(
   },
   Effect.gen(function* () {
     // Init で読んだ Config は、配備時に環境変数から読まれて Worker に secret として束縛される。
-    // 誤った値は設定エラーにして、配備の時点で止める。
+    // 誤った値は設定エラーにして、配備の時点で止める。ANTHROPIC_API_KEY は末尾の PipelineLive が読む。
     const jobSecret = yield* JobSecret;
     const allowedOperator = yield* AllowedOperator;
-    // in-process のクライアントと運用 API の handlers は、リクエストごとにホストしたモデルを要求する。
-    // 初期化の context 全体（Scope、MemoMap、ConfigProvider、Logger など）をリクエストに持ち込まない
-    // ように、モデルのサービスだけを取り出して渡す。
+    // AUTO_PUBLISH=true なら、cron と手動の起動でレビューと公開承認のゲートを外す（start/autoPublish.ts）。
+    const autoPublish = yield* AutoPublish;
+    // init は isolate ごとに走るので、info だと開発中に何度も出る。debug にする。
+    yield* Effect.logDebug(
+      autoPublish
+        ? "auto publish is on: review and publish gates are skipped"
+        : "auto publish is off: pack settings are used",
+    );
+    // fetch は PipelineLive の範囲の外で動くので、ホストしたモデルのサービスだけを渡す（inbound/fetch.ts）。
     const hosted = Context.make(Model.Internals, yield* Model.Internals);
+    // 運用 API の成果物の読み取りに使う。サービスの値だけを渡し、init の context は渡さない。
+    // R2 の binding は PipelineLive の R2ArtifactStore が配備時に Worker へ登録している。
+    const artifacts = yield* ArtifactStore;
 
-    // 30分おき: 開始すべき Episode を起動する（同じ runId は AlreadyRequested で冪等）。
-    // cron の handler はこの init の中で登録する。alchemy の listen は登録時の context を捕まえて
-    // 各回の実行に渡すので、末尾の Effect.provide(PipelineLive) が入れた Model.Internals がそのまま
-    // 使える。一方 fetch は init の返り値で、alchemy が init を評価し終えた後、PipelineLive を
-    // provide した範囲の外で登録する（alchemy の Platform.ts で serve を呼ぶ箇所）。そのため
-    // fetch には PipelineLive のサービスが無く、in-process のクライアントが要求する
-    // Model.Internals だけを `hosted` で渡す（init の context 全体は、上のとおり意図して渡さない）。
-    yield* Cloudflare.Workers.cron("*/30 * * * *", (controller) =>
-      Effect.gen(function* () {
-        const client = yield* OperatorApi.clientInProcess;
-        // パックごとに計画と送信の失敗を受け止め、1つの失敗で残りのパックを飛ばさない。
-        yield* requestPlanned(new Date(controller.scheduledTime), packs, (input) =>
-          client.RequestEpisode(input).pipe(
-            Effect.tap(() => Effect.logInfo(`requested ${input.runId}`)),
-            Effect.catchTag("AlreadyRequested", () => Effect.void),
-          ),
-        );
-      }).pipe(
-        Effect.scoped,
-        Effect.catchCause((cause) => Effect.logError("cron failed", cause)),
-      ),
-    );
-
-    // 運用 API（domain の Api の一部と手動起動）。OpenAPI も Access の背後に置く。
-    const operatorApp = yield* HttpApiBuilder.layer(PipelineApi, {
-      openapiPath: "/api/openapi.json",
-    }).pipe(
-      Layer.provide(PipelineApiLive),
-      Layer.provide([HttpPlatform.layer, Etag.layer]),
-      HttpRouter.toHttpEffect,
-    );
+    // cron の handler は init の中で登録する（登録時の context を各回の実行に使う）。
+    yield* registerCron({ autoPublish });
 
     return {
-      fetch: Effect.gen(function* () {
-        const request = yield* HttpServerRequest;
-        const target = route(request.url, request.method);
-        switch (target._tag) {
-          case "MethodNotAllowed":
-            return HttpServerResponse.text("method not allowed", {
-              status: 405,
-              headers: { allow: target.allow },
-            });
-          // ジョブのコールバック: 署名トークンで認証する（Access の外）。
-          case "JobCallback":
-            return yield* handleJobCallback({
-              secret: jobSecret,
-              body: request.json,
-              nowSeconds: Math.floor(Date.now() / 1000),
-              record: (input) =>
-                JobsApi.clientInProcess.pipe(
-                  Effect.flatMap((jobs) => jobs.RecordJobResult(input)),
-                  Effect.scoped,
-                  Effect.provideContext(hosted),
-                ),
-            });
-          // 運用 API: Access が通した、許可した人のリクエストか Worker でも確かめる（operatorOf）。
-          case "Api": {
-            const access = yield* Cloudflare.Access.Context;
-            const operator = yield* operatorOf(access, allowedOperator).pipe(Effect.option);
-            if (operator._tag === "None") {
-              return HttpServerResponse.text("unauthorized", { status: 401 });
-            }
-            return yield* operatorApp.pipe(
-              Effect.provideContext(hosted),
-              Effect.annotateLogs({ operator: operator.value }),
-            );
-          }
-          case "NotFound":
-            break;
-        }
-        return HttpServerResponse.text("Not Found", { status: 404 });
-      }).pipe(Effect.scoped),
+      fetch: yield* makeFetch({ jobSecret, allowedOperator, autoPublish, hosted, artifacts }),
     };
   }).pipe(Effect.provide(Layer.mergeAll(PipelineLive, Cloudflare.Workers.CronEventSourceLive))),
 ) {}
