@@ -184,11 +184,15 @@ cloudflared access login https://<host>
 
 ## 結果（サブプロジェクト2、dev）
 
-実施は Task 15。
+2026-12-29 に `fx-daily:2026-12-24` で実施（直近の `fx-daily:2026-12-28` は、配備し直す前の stub の Worker で cron が開始し、レビュー期限で却下済みだった）。
 
 | 手順 | 結果 |
 |---|---|
-| smoke テスト | 2026-12-29: investingLive 50、ZeroHedge 25、FX Wave 3 |
-| 1〜2. 開始・台本 | 未実施 |
-| 台本の確認（R2） | 未実施 |
-| write の所要時間・費用 | 未実施 |
+| smoke テスト | investingLive 50、ZeroHedge 25、FX Wave 3 |
+| plan | PipelineWorker の更新1件。`ANTHROPIC_API_KEY` が secret として追加され、`AUTO_PUBLISH` は無し |
+| 1〜2. 開始・台本 | 04:59:46 UTC に開始、05:01:50 にレビュー待ち（collect・select は 45 秒以内）。期間内の記事 14 件、トピック 3 件（JPY / JPY・USD / EUR）、本編 3,291 字 |
+| 台本の確認 | 成果物 API で `script.r1`・`script.lint-r1`・`collect.items` などを読んだ。lint は1回目で違反 0。全ブロックに scene、cue は 6 個、時刻とペアは期間内 |
+| write の所要時間・費用 | 1回の write は約2分。DO の Activity に十分収まる。費用は Console の使用量で確認する |
+| 差し戻し | 05:24:40 に「topic-2 の深掘りを短く、個別銘柄を外す」で差し戻し、05:26:16 に r2。変わったのは topic-2 の deepDive だけ（9 発話 → 5 発話）で、他のブロックは r1 と同じ。lint は違反 0 |
+| 承認〜公開 | r2 を承認し、stub の描画のコールバックを送って `published`（全ステージ完了） |
+| cron | `fx-daily:2026-12-28` が cron で自動開始されたことを確認（サブプロジェクト1の未確認項目） |
