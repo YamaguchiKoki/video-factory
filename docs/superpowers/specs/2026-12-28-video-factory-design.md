@@ -144,7 +144,7 @@ GenrePack {
     publishGate: false,
     render: { deadlineMinutes: 60, maxAttempts: 2 },
   },
-  publish: { youtube: { channel, privacy, publishAt: "08:30 Asia/Tokyo", lateMargin: "10m" }, thumbnailStyle, descriptionTemplate },
+  publish: { youtube: { channel, privacy, publishAt: "08:00 Asia/Tokyo", lateMargin: "10m" }, thumbnailStyle, descriptionTemplate },
 }
 ```
 
@@ -158,6 +158,7 @@ GenrePack {
 - 対象は NY の月〜金セッション。JST では火〜土の朝に実行される。
 - 想定タイムライン（冬時間）: 07:30 JST 開始 → Collect〜Script 約10分 → レビュー最大2時間 → Voice〜Render 約45分。
 - 公開予約時刻 = max(`publishAt`, 完成時刻 + `lateMargin`)。予定より遅れた場合も公開はするが、Notifier で遅延を通知する。
+- fx-daily の `publishAt` は 08:00 JST。夏時間は 06:30 開始で間に合う。冬時間は 07:30 開始のため、完全自動でも 08:35 前後の公開になる見込みで、この遅れは許容する（2026-12-29 決定）。
 
 - 手動起動では取引日を指定できる。`window` と `settings` は常にパックから導き、クライアントは上書きできない（§6.2）。
 - `review.onTimeout` の既定は `reject`（誤情報の自動公開を防ぐ）。`approve` も設定できる。
