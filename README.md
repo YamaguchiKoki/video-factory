@@ -26,37 +26,6 @@ FX ニュースの解説動画を、平日ごとに自動で作る YouTube 向�
 | Cloudflare Access      | `/api` とレビュー UI を許可した 1 人だけに開ける。`/jobs/callback` は署名トークンで守る                                      |
 | 外部                   | ニュース源（RSS、FX Wave の PDF）、Claude API（台本）、Google Cloud TTS（音声）、YouTube Data API（予約投稿）、Slack（通知） |
 
-## Episode の状態遷移
-
-ProduceEpisode Saga は `collect → select → script → voice → resolveVisuals → render → package → publish` の順に進み、
-その進捗を Episode 集約が状態として持つ。縦がコマンド（送り手）、横が現在の状態で、マスは「次の状態 / 遷移に伴う動作」。
-
-| コマンド \\ 現在の状態            | New                             | InProgress                                            | AwaitingReview                                                                                        | AwaitingPublish                         | Failed                                                   | Published            | Rejected             |
-| --------------------------------- | ------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------- | -------------------------------------------------------- | -------------------- | -------------------- |
-| `RequestEpisode`（cron・手動）    | InProgress(collect) / Saga 起動 | ✗ AlreadyRequested                                    | ✗ AlreadyRequested                                                                                    | ✗ AlreadyRequested                      | ✗ AlreadyRequested                                       | ✗ AlreadyRequested   | ✗ AlreadyRequested   |
-| `RecordStageCompleted`（Saga）    | —                               | InProgress(次のステージ) / 成果物を記録               | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
-| `SubmitForReview`（Saga）         | —                               | AwaitingReview / レビュー期限を予約                   | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
-| `ApproveScript`（運用者）         | ✗ NotAwaitingReview             | ✗ NotAwaitingReview                                   | InProgress(script) / Saga に承認を通知 ※1                                                             | ✗ NotAwaitingReview                     | ✗ NotAwaitingReview                                      | ✗ NotAwaitingReview  | ✗ NotAwaitingReview  |
-| `RequestRevision`（運用者）       | ✗ NotAwaitingReview             | ✗ NotAwaitingReview                                   | InProgress(script, revision+1) / Saga に差し戻しを通知 ※1 ※2                                          | ✗ NotAwaitingReview                     | ✗ NotAwaitingReview                                      | ✗ NotAwaitingReview  | ✗ NotAwaitingReview  |
-| `ExpireReview`（レビュー期限）    | —                               | —                                                     | onTimeout=approve: InProgress(script) / Saga に承認を通知<br>onTimeout=reject: Rejected / Saga を中断 | —                                       | —                                                        | —                    | —                    |
-| `StartJob`（Saga）                | —                               | InProgress(ジョブ実行中) / ジョブ期限を予約           | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
-| `RecordJobResult`（コールバック） | —                               | InProgress(ジョブなし) / Saga に結果を通知 ※3         | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
-| `ExpireJob`（ジョブ期限）         | —                               | InProgress(ジョブなし) / Saga に一時的な失敗を通知 ※3 | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
-| `SubmitForPublish`（Saga）        | —                               | AwaitingPublish                                       | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
-| `ApprovePublish`（運用者）        | ✗ NotAwaitingPublish            | ✗ NotAwaitingPublish                                  | ✗ NotAwaitingPublish                                                                                  | InProgress(publish) / Saga に承認を通知 | ✗ NotAwaitingPublish                                     | ✗ NotAwaitingPublish | ✗ NotAwaitingPublish |
-| `BeginPublish`（Saga）            | —                               | InProgress(変化なし) / 公開の許可を返す ※4            | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
-| `RecordPublished`（Saga）         | —                               | **Published**                                         | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
-| `MarkFailed`（Saga）              | —                               | Failed(ステージ)                                      | Failed(ステージ)                                                                                      | Failed(ステージ)                        | —                                                        | —                    | —                    |
-| `RetryEpisode`（運用者）          | ✗ NotFailed                     | ✗ NotFailed                                           | ✗ NotFailed                                                                                           | ✗ NotFailed                             | InProgress(再開ステージ, attempt+1) / 新しい Saga を起動 | ✗ NotFailed          | ✗ NotFailed          |
-| `RejectEpisode`（運用者）         | ✗ NotRequested                  | **Rejected** / Saga を中断                            | **Rejected** / Saga を中断                                                                            | **Rejected** / Saga を中断              | **Rejected**                                             | ✗ AlreadyTerminal    | ✗ AlreadyTerminal    |
-
-- `—`: 無視する（イベントを出さず、状態もそのまま）。`✗ X`: Rejection `X` で拒否する。
-- 現在の attempt・revision・jobAttempt と合わないコマンドや、再実行で重なったコマンドは、どのマスでも `—`（冪等）。
-- ※1 revision が古ければ `✗ StaleRevision`。※2 `maxRevisions` を超えると `✗ RevisionLimitReached`。
-- ※3 実行中のジョブと一致するときだけ。一時的な失敗なら Saga が `maxAttempts` まで起動し直す。
-- ※4 公開ゲートが OFF か承認済みのときだけ許可する。却下・失敗の後は `—` になり、Saga は公開せずに終わる。
-- 終状態は Published と Rejected。Failed から出られるのは `RetryEpisode` と `RejectEpisode` だけ。
-
 ## ディレクトリ構成
 
 ```
@@ -90,6 +59,37 @@ video-factory/
 ```
 
 依存の向きは `apps → adapters / plugins / genres → domain` の一方向で、oxlint（`.oxlintrc.json`）で強制している。
+
+## Episode の状態遷移
+
+ProduceEpisode Saga は `collect → select → script → voice → resolveVisuals → render → package → publish` の順に進み、
+その進捗を Episode 集約が状態として持つ。縦がコマンド（送り手）、横が現在の状態で、マスは「次の状態 / 遷移に伴う動作」。
+
+| コマンド \\ 現在の状態            | New                             | InProgress                                            | AwaitingReview                                                                                        | AwaitingPublish                         | Failed                                                   | Published            | Rejected             |
+| --------------------------------- | ------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------- | -------------------------------------------------------- | -------------------- | -------------------- |
+| `RequestEpisode`（cron・手動）    | InProgress(collect) / Saga 起動 | ✗ AlreadyRequested                                    | ✗ AlreadyRequested                                                                                    | ✗ AlreadyRequested                      | ✗ AlreadyRequested                                       | ✗ AlreadyRequested   | ✗ AlreadyRequested   |
+| `RecordStageCompleted`（Saga）    | —                               | InProgress(次のステージ) / 成果物を記録               | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
+| `SubmitForReview`（Saga）         | —                               | AwaitingReview / レビュー期限を予約                   | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
+| `ApproveScript`（運用者）         | ✗ NotAwaitingReview             | ✗ NotAwaitingReview                                   | InProgress(script) / Saga に承認を通知 ※1                                                             | ✗ NotAwaitingReview                     | ✗ NotAwaitingReview                                      | ✗ NotAwaitingReview  | ✗ NotAwaitingReview  |
+| `RequestRevision`（運用者）       | ✗ NotAwaitingReview             | ✗ NotAwaitingReview                                   | InProgress(script, revision+1) / Saga に差し戻しを通知 ※1 ※2                                          | ✗ NotAwaitingReview                     | ✗ NotAwaitingReview                                      | ✗ NotAwaitingReview  | ✗ NotAwaitingReview  |
+| `ExpireReview`（レビュー期限）    | —                               | —                                                     | onTimeout=approve: InProgress(script) / Saga に承認を通知<br>onTimeout=reject: Rejected / Saga を中断 | —                                       | —                                                        | —                    | —                    |
+| `StartJob`（Saga）                | —                               | InProgress(ジョブ実行中) / ジョブ期限を予約           | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
+| `RecordJobResult`（コールバック） | —                               | InProgress(ジョブなし) / Saga に結果を通知 ※3         | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
+| `ExpireJob`（ジョブ期限）         | —                               | InProgress(ジョブなし) / Saga に一時的な失敗を通知 ※3 | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
+| `SubmitForPublish`（Saga）        | —                               | AwaitingPublish                                       | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
+| `ApprovePublish`（運用者）        | ✗ NotAwaitingPublish            | ✗ NotAwaitingPublish                                  | ✗ NotAwaitingPublish                                                                                  | InProgress(publish) / Saga に承認を通知 | ✗ NotAwaitingPublish                                     | ✗ NotAwaitingPublish | ✗ NotAwaitingPublish |
+| `BeginPublish`（Saga）            | —                               | InProgress(変化なし) / 公開の許可を返す ※4            | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
+| `RecordPublished`（Saga）         | —                               | **Published**                                         | —                                                                                                     | —                                       | —                                                        | —                    | —                    |
+| `MarkFailed`（Saga）              | —                               | Failed(ステージ)                                      | Failed(ステージ)                                                                                      | Failed(ステージ)                        | —                                                        | —                    | —                    |
+| `RetryEpisode`（運用者）          | ✗ NotFailed                     | ✗ NotFailed                                           | ✗ NotFailed                                                                                           | ✗ NotFailed                             | InProgress(再開ステージ, attempt+1) / 新しい Saga を起動 | ✗ NotFailed          | ✗ NotFailed          |
+| `RejectEpisode`（運用者）         | ✗ NotRequested                  | **Rejected** / Saga を中断                            | **Rejected** / Saga を中断                                                                            | **Rejected** / Saga を中断              | **Rejected**                                             | ✗ AlreadyTerminal    | ✗ AlreadyTerminal    |
+
+- `—`: 無視する（イベントを出さず、状態もそのまま）。`✗ X`: Rejection `X` で拒否する。
+- 現在の attempt・revision・jobAttempt と合わないコマンドや、再実行で重なったコマンドは、どのマスでも `—`（冪等）。
+- ※1 revision が古ければ `✗ StaleRevision`。※2 `maxRevisions` を超えると `✗ RevisionLimitReached`。
+- ※3 実行中のジョブと一致するときだけ。一時的な失敗なら Saga が `maxAttempts` まで起動し直す。
+- ※4 公開ゲートが OFF か承認済みのときだけ許可する。却下・失敗の後は `—` になり、Saga は公開せずに終わる。
+- 終状態は Published と Rejected。Failed から出られるのは `RetryEpisode` と `RejectEpisode` だけ。
 
 ## 開発
 
