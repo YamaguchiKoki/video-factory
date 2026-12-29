@@ -99,7 +99,7 @@ Saga はジョブからの完了 signal を `DurableDeferred` で待つ。20〜4
 | `Renderer` | タイムラインから mp4 を生成する | `apps/renderer`（Remotion on Containers） |
 | `Thumbnailer` | 背景 + テキスト合成でサムネイルを生成する | renderer の静止画出力 |
 | `Publisher` | 予約投稿・非公開化 | YouTube Data API |
-| `Notifier` | レビュー待ち・失敗・公開完了の通知 | Discord Webhook（仮定） |
+| `Notifier` | レビュー待ち・失敗・公開完了の通知 | Slack（Incoming Webhook） |
 | `ArtifactStore` | 成果物の保存・取得 | R2 |
 
 **domain から見たポート:** Saga が直接呼ぶのは、ステージ単位の ExternalSystem 3つ（`Newsroom`: collect / select / write、`Studio`: narrate / resolveVisuals / startRender / package、`Channel`: publish）と、Context.Service ポートの `Notifier` だけ。上表の部品ポート（NewsSource、SignalProvider、Writer など）は、これらのアダプタの内側で組み合わせる。`ArtifactStore` もアダプタ側（`core/adapters`）のポートで、domain は R2 キーの対応（ArtifactMap）だけを扱う。失敗は `StageFailure { reason, transient }` で返し、transient ならステップ内でリトライする。
@@ -113,7 +113,7 @@ Saga はジョブからの完了 signal を `DurableDeferred` で待つ。20〜4
 | R2 | 成果物（`runs/{runId}/...`）、TTS キャッシュ、市場データキャッシュ |
 | Containers（`apps/renderer`） | `/render`（Remotion）、暫定の `/resolve`（Node 依存のビジュアル解決） |
 | Cron Triggers | パックの schedule による起動 |
-| Secrets | `JOB_TOKEN_SECRET`（ジョブのコールバック用トークンの HMAC 鍵）。`ANTHROPIC_API_KEY`（サブプロジェクト2から）。サブプロジェクト3以降で Google / YouTube OAuth リフレッシュトークン / Discord Webhook を追加する |
+| Secrets | `JOB_TOKEN_SECRET`（ジョブのコールバック用トークンの HMAC 鍵）。`ANTHROPIC_API_KEY`（サブプロジェクト2から）。サブプロジェクト3以降で Google / YouTube OAuth リフレッシュトークン / Slack Webhook URL を追加する |
 | Access | スタックが2つの Access アプリケーションを作る。Worker 全体（workers.dev とプレビュー URL）を守るもの（許可するメールアドレスは配備時の環境変数 `ACCESS_ALLOWED_EMAIL`）と、`/jobs/callback` だけを通す bypass。Worker は Access が通したリクエストに付く `ctx.access` から操作者のメールアドレスを得て、同じ `ACCESS_ALLOWED_EMAIL` と照合する（別の Access アプリケーションに通されても、許可した人しか使えない）。Zero Trust の組織（チームドメイン）はアカウントに1つで変更できないため、スタックでは管理しない |
 
 Containers の上限（2026-12 時点）: 定義済み最大 `standard-4`（4 vCPU / 12 GiB / 20 GB）、カスタムで最大 8 vCPU / 24 GiB / 40 GB。
@@ -376,7 +376,7 @@ packages/
   core/
     domain/                   Episode、Saga、ポート、番組フォーマット、
                               純粋ロジック（スコアリング、紐づけ、ScriptLint、タイムライン構築）
-    adapters/                 ジャンル非依存の Layer：Claude、Google TTS、YouTube、R2、Discord
+    adapters/                 ジャンル非依存の Layer：Claude、Google TTS、YouTube、R2、Slack
   plugins/                    ジャンル横断で再利用する部品（部品ごとに1パッケージ）
     source-rss/
     source-html-pdf-index/
@@ -444,4 +444,4 @@ alchemy.run.ts                スタック定義（stage: dev / prod。stub を�
 2. **コンテンツ**: Collect → Select → Script（`source-*`、`signal-fx-price-move`、ScriptLint、Writer アダプタ）、レビュー UI、spike 3
 3. **音声**: Narrator アダプタ、キャッシュ、タイミング確定
 4. **映像**: ResolveVisuals、`visual-*`、タイムライン構築、`apps/renderer`、ショート、spike 1・2、spike 4 の Containers 部分
-5. **配信**: Package（メタデータ、サムネイル）、Publisher、Notifier（Discord）、spike 5。PublishGate の仕組み自体はサブプロジェクト1で作る
+5. **配信**: Package（メタデータ、サムネイル）、Publisher、Notifier（Slack）、spike 5。PublishGate の仕組み自体はサブプロジェクト1で作る
