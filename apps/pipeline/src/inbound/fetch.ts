@@ -1,5 +1,6 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type * as Model from "@alchemy.run/domain/Model";
+import type { ArtifactStore } from "@vf/adapters/ArtifactStore";
 import { JobsApi } from "@vf/domain/api/JobsApi.api";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -31,19 +32,30 @@ export interface FetchOptions {
    * これで渡し、init の context 全体（Scope、MemoMap、ConfigProvider、Logger など）は持ち込まない。
    */
   readonly hosted: Context.Context<Model.Internals>;
+  /**
+   * init で取り出した成果物置き場（R2）。運用 API の成果物の読み取りが閉包に持つ。
+   * R2 の操作が要求する RuntimeContext は、fetch の各リクエストで alchemy が与える。
+   */
+  readonly artifacts: ArtifactStore["Service"];
 }
 
 /**
  * Worker の fetch。init の中で1度だけ評価し、運用 API の app もここで1度だけ組み立てる。
  * 行き先は {@link route} で決める: ジョブのコールバック（Access の外）と運用 API（Access の背後）。
  */
-export const makeFetch = ({ jobSecret, allowedOperator, autoPublish, hosted }: FetchOptions) =>
+export const makeFetch = ({
+  jobSecret,
+  allowedOperator,
+  autoPublish,
+  hosted,
+  artifacts,
+}: FetchOptions) =>
   Effect.gen(function* () {
-    // 運用 API（domain の Api の一部と手動起動）。OpenAPI も Access の背後に置く。
+    // 運用 API（domain の Api の一部、手動起動、成果物の読み取り）。OpenAPI も Access の背後に置く。
     const operatorApp = yield* HttpApiBuilder.layer(PipelineApi, {
       openapiPath: "/api/openapi.json",
     }).pipe(
-      Layer.provide(pipelineApiLive({ autoPublish })),
+      Layer.provide(pipelineApiLive({ autoPublish, artifacts })),
       Layer.provide([HttpPlatform.layer, Etag.layer]),
       HttpRouter.toHttpEffect,
     );

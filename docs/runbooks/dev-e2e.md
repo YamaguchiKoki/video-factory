@@ -118,8 +118,17 @@ cloudflared access login https://<host>
 
    `candidate` に `script.r1`・`script.short-r1`・`script.lint-r1` がある。
 
-   **台本を確かめる。** R2 の `runs/fx-daily:<取引日>/script/r1.json` と `lint-r1.json` を読む
-   （ダッシュボード、または `alchemy` の R2 の操作）。`collect/items.json` の `statuses` で、ソースごとの取得状況を確かめる。
+   **台本を確かめる。** 運用 API で成果物を読む（R2 に置いた JSON がそのまま返る）。名前は
+   `<段階>.<名前>` で、`runs/<runId>/<段階>/<名前>.json` のキーを指す。runId の `:` は `%3A` にする。
+
+   ```
+   cloudflared access curl "https://<host>/api/runs/fx-daily%3A<取引日>/artifacts/script.r1"
+   cloudflared access curl "https://<host>/api/runs/fx-daily%3A<取引日>/artifacts/script.lint-r1"
+   cloudflared access curl "https://<host>/api/runs/fx-daily%3A<取引日>/artifacts/collect.items"
+   ```
+
+   `collect.items` の `statuses` で、ソースごとの取得状況を確かめる。無い成果物は 404（`ArtifactNotFound`）、
+   形の違う runId や名前は 400。
 
 3. **台本を承認する。** Domain の Api は本文を `input` で包む。
 

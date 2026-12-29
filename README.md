@@ -111,4 +111,4 @@ pnpm dev          # alchemy dev（ローカル）
 AUTO_PUBLISH=true JOB_TOKEN_SECRET=... ACCESS_ALLOWED_EMAIL=... ANTHROPIC_API_KEY=... pnpm run deploy --stage dev --yes
 ```
 
-on か off かは Worker の起動時に info ログ（`auto publish is on` / `off`）で出る。いまは Studio と Channel が stub なので、on にしても実際には何も投稿されない。
+on か off かは Worker の起動時に debug ログ（`auto publish is on` / `off`）で出る（init は isolate ごとに走るため、info にはしない）。いまは Studio と Channel が stub なので、on にしても実際には何も投稿されない。

@@ -1,5 +1,8 @@
 import * as DomainHttp from "@alchemy.run/domain/Http";
+import type { ArtifactStore } from "@vf/adapters/ArtifactStore";
+import { artifactKey } from "@vf/adapters/Artifacts";
 import { OperatorApi } from "@vf/domain/api/OperatorApi.api";
+import { RunId } from "@vf/domain/Episode/aggregate/Episode.id";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as HttpApi from "effect/http-api/HttpApi";
@@ -7,6 +10,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as OpenApi from "effect/http-api/OpenApi";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import type { StartOptions } from "../../start/autoPublish.ts";
@@ -63,10 +67,42 @@ export class Episodes extends HttpApiGroup.make("Episodes")
   .add(StartEpisode)
   .annotate(OpenApi.Description, "パックのスケジュールと設定に従った、Episode の手動起動。") {}
 
+/**
+ * 成果物を読む path の runId。domain の RunId に加えて `{packId}:{YYYY-MM-DD}` の形に限る
+ * （エンコードした `/` などで、R2 の別のキーを指せないようにする）。
+ */
+export const ArtifactRunId = RunId.check(Schema.isPattern(/^[a-z][a-z0-9-]*:\d{4}-\d{2}-\d{2}$/));
+
+/**
+ * 成果物の名前 `<段階>.<名前>`（例: `script.r1`、`script.short-r1`、`collect.items`）。
+ * `/` と `.` の重なりを許さないので、キーは必ず `runs/{runId}/<段階>/<名前>.json` になる。
+ */
+export const ArtifactName = Schema.String.check(
+  Schema.isPattern(/^[a-z][a-zA-Z0-9]*\.[a-z][a-zA-Z0-9-]*$/),
+);
+
+export class ArtifactNotFound extends Schema.TaggedError<ArtifactNotFound>()(
+  "ArtifactNotFound",
+  { runId: Schema.String, name: Schema.String },
+  { httpApiStatus: 404 },
+) {}
+
+/** ステージの成果物（R2 に置いた JSON）を、置いたままの本文で返す。 */
+export const ReadArtifact = HttpApiEndpoint.get("ReadArtifact", "/runs/:runId/artifacts/:name", {
+  params: { runId: ArtifactRunId, name: ArtifactName },
+  success: Schema.Unknown,
+  error: ArtifactNotFound,
+});
+
+export class Artifacts extends HttpApiGroup.make("Artifacts")
+  .add(ReadArtifact)
+  .annotate(OpenApi.Description, "ステージの成果物（台本の候補など）の読み取り。") {}
+
 /** Worker が `/api` 以下で配信する API（Cloudflare Access の背後）。 */
 export class PipelineApi extends HttpApi.make("PipelineApi")
   .add(OperatorHttp.group)
   .add(Episodes)
+  .add(Artifacts)
   .prefix("/api") {}
 
 /** 手動起動の handler。`options` は init で読んだ値で、クライアントからは受け取らない。 */
@@ -102,6 +138,34 @@ export const episodesLive = (options: StartOptions) =>
     ),
   );
 
+/**
+ * 成果物の読み取りの handler。`store` は init で取り出した成果物置き場で、閉包に持つ
+ * （fetch は PipelineLive の範囲の外で動くので、リクエストの context からは引けない）。
+ * 本文は検証も再エンコードもせず、置いたままの JSON を返す。
+ */
+export const artifactsLive = (store: ArtifactStore["Service"]) =>
+  HttpApiBuilder.group(PipelineApi, "Artifacts", (handlers) =>
+    handlers.handle(
+      "ReadArtifact",
+      Effect.fn(function* ({ params }) {
+        const text = yield* store.getText(artifactKey(params.runId, params.name));
+        if (text === null) {
+          return yield* new ArtifactNotFound({ runId: params.runId, name: params.name });
+        }
+        return HttpServerResponse.text(text, { contentType: "application/json" });
+      }),
+    ),
+  );
+
+export interface PipelineApiOptions extends StartOptions {
+  /** init で取り出した成果物置き場（R2）。 */
+  readonly artifacts: ArtifactStore["Service"];
+}
+
 /** `/api` 以下の全エンドポイントの handlers。 */
-export const pipelineApiLive = (options: StartOptions) =>
-  Layer.mergeAll(OperatorHttp.layerFor(PipelineApi), episodesLive(options));
+export const pipelineApiLive = ({ artifacts, ...options }: PipelineApiOptions) =>
+  Layer.mergeAll(
+    OperatorHttp.layerFor(PipelineApi),
+    episodesLive(options),
+    artifactsLive(artifacts),
+  );
